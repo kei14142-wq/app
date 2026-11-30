@@ -291,8 +291,11 @@ async function renderGroup(id) {
   // 24時間プレイリスト = 有効なストーリーの全曲
   const playlist = [];
   for (const s of stories) for (const t of s.tracks) playlist.push({ ...t, by: memberById[s.user_id], storyId: s.id });
+  playlist.sort((a, b) => b.expiresAt - a.expiresAt); // 新しく聴かれた曲が上
 
-  const canExport = ['spotify', 'apple'].filter((p) => state.connections.includes(p));
+  const hasSpotify = state.connections.includes('spotify');
+  const hasApple = state.connections.includes('apple');
+  const sync = data.sync;
 
   view.innerHTML = `
     <div class="row"><a href="#/" class="btn ghost sm">←</a><h1 class="grow" style="margin:0">${esc(group.name)}</h1></div>
@@ -322,16 +325,31 @@ async function renderGroup(id) {
         ? `<ul class="tracks card">${playlist
             .map(
               (t) =>
-                `<li class="track">${trackRow(t, `<div class="by">${esc(t.by.name)} が聴いてた <span class="prov">${PROVIDER_LABEL[t.provider]}</span></div>`)}</li>`
+                `<li class="track">${trackRow(
+                  t,
+                  `<div class="by">${esc(t.by.name)} が聴いてた <span class="prov">${PROVIDER_LABEL[t.provider]}</span> · ${shortLeft(t.expiresAt)}</div>`
+                )}</li>`
             )
-            .join('')}</ul>
-           <div class="row" style="margin-top:12px;flex-wrap:wrap">
-             ${canExport.includes('spotify') ? '<button class="btn spotify grow" data-export="spotify">Spotify に保存</button>' : ''}
-             ${canExport.includes('apple') ? '<button class="btn apple grow" data-export="apple">Apple Music に保存</button>' : ''}
-           </div>
-           ${!canExport.length ? '<p class="empty" style="padding:8px">Spotify か Apple Music を連携すると、このプレイリストを保存できます</p>' : ''}`
+            .join('')}</ul>`
         : `<div class="empty card">まだ誰も投稿していません。<br>最近聴いた曲をシェアしてみましょう 🎧</div>`
     }
+    <p class="empty" style="padding:8px 0 0;text-align:left;font-size:13px">曲は<b>再生から24時間</b>で自動的に消えます（Apple Music の曲は投稿から24時間）</p>
+
+    ${
+      hasSpotify
+        ? sync
+          ? `<div class="card stack" style="margin-top:12px">
+               <div><b>🔄 Spotify プレイリストを自動更新中</b><br>
+               <small style="color:var(--muted)">曲が追加・失効するたびに中身が入れ替わります${sync.synced_at ? `（最終更新 ${timeAgo(sync.synced_at)}）` : ''}</small></div>
+               <div class="row">
+                 ${sync.url ? `<a class="btn spotify grow" href="${esc(sync.url)}" target="_blank" rel="noopener">Spotify で開く</a>` : ''}
+                 <button class="btn ghost" id="sync-stop">停止</button>
+               </div>
+             </div>`
+          : `<button class="btn spotify block" id="sync-start" style="margin-top:12px">Spotify に自動更新プレイリストを作る</button>`
+        : '<p class="empty" style="padding:8px">Spotify を連携すると、24時間で自動的に入れ替わるプレイリストを作れます</p>'
+    }
+    ${hasApple && playlist.length ? '<button class="btn apple block" id="apple-export" style="margin-top:10px">Apple Music に保存（今の曲で1回だけ）</button>' : ''}
 
     ${
       mine.length
@@ -367,23 +385,42 @@ async function renderGroup(id) {
         renderGroup(id);
       })
   );
-  view.querySelectorAll('[data-export]').forEach(
-    (b) =>
-      (b.onclick = async () => {
-        b.disabled = true;
-        b.textContent = '作成中…';
-        try {
-          const r = await api(`/api/groups/${id}/export`, { body: { provider: b.dataset.export } });
-          toast(`${r.added}曲を保存しました${r.missing ? `（${r.missing}曲は見つかりませんでした）` : ''}`);
-          if (r.url) window.open(r.url, '_blank', 'noopener');
-        } catch (err) {
-          toast(err.message);
-        } finally {
-          b.disabled = false;
-          b.textContent = `${PROVIDER_LABEL[b.dataset.export]} に保存`;
-        }
-      })
-  );
+  const syncStart = $('#sync-start');
+  if (syncStart)
+    syncStart.onclick = async () => {
+      syncStart.disabled = true;
+      syncStart.textContent = '作成中…';
+      try {
+        const r = await api(`/api/groups/${id}/spotify-sync`, { method: 'POST' });
+        toast(`プレイリストを作成しました（${r.added}曲${r.missing ? `・${r.missing}曲は見つからず` : ''}）`);
+        if (r.url) window.open(r.url, '_blank', 'noopener');
+        renderGroup(id);
+      } catch (err) {
+        toast(err.message);
+        syncStart.disabled = false;
+        syncStart.textContent = 'Spotify に自動更新プレイリストを作る';
+      }
+    };
+  const syncStop = $('#sync-stop');
+  if (syncStop)
+    syncStop.onclick = async () => {
+      if (!confirm('自動更新を止めますか？（Spotify のプレイリスト自体は残ります）')) return;
+      await api(`/api/groups/${id}/spotify-sync`, { method: 'DELETE' });
+      renderGroup(id);
+    };
+  const appleBtn = $('#apple-export');
+  if (appleBtn)
+    appleBtn.onclick = async () => {
+      appleBtn.disabled = true;
+      try {
+        const r = await api(`/api/groups/${id}/export`, { method: 'POST' });
+        toast(`${r.added}曲を保存しました${r.missing ? `（${r.missing}曲は見つかりませんでした）` : ''}`);
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        appleBtn.disabled = false;
+      }
+    };
 }
 
 // ---------- 投稿画面 ----------
@@ -401,7 +438,7 @@ async function renderCompose(groupId) {
 
   view.innerHTML = `
     <div class="row"><a href="#/g/${groupId}" class="btn ghost sm">←</a><h1 class="grow" style="margin:0">ストーリーを追加</h1></div>
-    <p class="lead" style="margin-top:8px">最近聴いた曲から選んでください（最大10曲）。24時間後に自動で消えます。</p>
+    <p class="lead" style="margin-top:8px">最近聴いた曲から選んでください（最大10曲）。各曲は再生から24時間で自動的に消えます。</p>
     <div class="tabs" id="tabs">${available
       .map((p) => `<button data-p="${p}" class="${p === provider ? 'on' : ''}">${PROVIDER_LABEL[p]}</button>`)
       .join('')}</div>
@@ -440,7 +477,7 @@ async function renderCompose(groupId) {
       .map(
         (t) => `<li class="track selectable" data-id="${esc(t.id)}">${trackRow(
           t,
-          t.playedAt ? `<div class="by">${timeAgo(t.playedAt)}</div>` : ''
+          `<div class="by">${t.playedAt ? `${timeAgo(t.playedAt)}に再生 · ` : ''}${timeLeft(t.expiresAt)}で消えます</div>`
         )}<span class="check"></span></li>`
       )
       .join('');
@@ -532,7 +569,7 @@ function showSlide() {
   viewer.elapsed = 0;
   $('#v-avatar').outerHTML = avatar(reel.user, 'sm').replace('<span', '<span id="v-avatar"');
   $('#v-name').textContent = reel.user.id === currentGroup.me ? 'あなた' : reel.user.name;
-  $('#v-time').textContent = `${timeAgo(story.created_at)} · ${timeLeft(story.expires_at)}`;
+  $('#v-time').textContent = `${track.playedAt ? `${timeAgo(track.playedAt)}に再生` : timeAgo(story.created_at)} · ${timeLeft(track.expiresAt)}`;
   $('#viewer-bg').style.cssText = artStyle(track);
   const art = $('#v-art');
   art.style.cssText = artStyle(track);

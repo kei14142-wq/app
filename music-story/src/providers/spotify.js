@@ -88,25 +88,36 @@ function createSpotify(config) {
   }
 
   // 他サービスの曲を Spotify の曲 URI に解決 (ISRC 優先、なければ曲名+アーティスト)
+  const resolveCache = new Map();
   async function resolve(token, track) {
     if (track.provider === 'spotify') return `spotify:track:${track.id}`;
+    const key = `${track.provider}:${track.id}`;
+    if (resolveCache.has(key)) return resolveCache.get(key);
     const queries = [];
     if (track.isrc) queries.push(`isrc:${track.isrc}`);
     queries.push(`track:${track.title} artist:${track.artist.split(',')[0]}`);
+    let uri = null;
     for (const q of queries) {
       const json = await api(token, `/search?type=track&limit=1&q=${encodeURIComponent(q)}`);
-      const hit = json.tracks?.items?.[0];
-      if (hit) return hit.uri;
+      uri = json.tracks?.items?.[0]?.uri || null;
+      if (uri) break;
     }
-    return null;
+    resolveCache.set(key, uri);
+    return uri;
   }
 
-  async function createPlaylist(token, { name, description, tracks }) {
+  async function resolveUris(token, tracks) {
     const uris = [];
+    let missing = 0;
     for (const t of tracks) {
       const uri = await resolve(token, t).catch(() => null);
-      if (uri && !uris.includes(uri)) uris.push(uri);
+      if (!uri) missing++;
+      else if (!uris.includes(uri)) uris.push(uri);
     }
+    return { uris, missing };
+  }
+
+  async function createEmptyPlaylist(token, { name, description }) {
     const body = JSON.stringify({ name, description, public: false });
     let playlist;
     try {
@@ -116,22 +127,25 @@ function createSpotify(config) {
       const me = await api(token, '/me');
       playlist = await api(token, `/users/${encodeURIComponent(me.id)}/playlists`, { method: 'POST', body });
     }
-    for (let i = 0; i < uris.length; i += 100) {
-      const chunk = JSON.stringify({ uris: uris.slice(i, i + 100) });
-      try {
-        await api(token, `/playlists/${playlist.id}/items`, { method: 'POST', body: chunk });
-      } catch (e) {
-        await api(token, `/playlists/${playlist.id}/tracks`, { method: 'POST', body: chunk });
-      }
-    }
-    return {
-      url: playlist.external_urls?.spotify || null,
-      added: uris.length,
-      missing: tracks.length - uris.length,
-    };
+    return { id: playlist.id, url: playlist.external_urls?.spotify || null };
   }
 
-  return { name: 'spotify', enabled, authUrl, exchangeCode, refresh, recentlyPlayed, createPlaylist };
+  // プレイリストの中身を丸ごと置き換える (最大100曲)。空配列なら空にする
+  async function replaceItems(token, playlistId, uris) {
+    const body = JSON.stringify({ uris: uris.slice(0, 100) });
+    try {
+      await api(token, `/playlists/${playlistId}/items`, { method: 'PUT', body });
+    } catch (e) {
+      if (e.status === 404) {
+        // 新エンドポイントが無い場合は旧エンドポイント。プレイリスト自体が無ければ再度 404
+        await api(token, `/playlists/${playlistId}/tracks`, { method: 'PUT', body });
+      } else {
+        throw e;
+      }
+    }
+  }
+
+  return { name: 'spotify', enabled, authUrl, exchangeCode, refresh, recentlyPlayed, resolveUris, createEmptyPlaylist, replaceItems };
 }
 
 module.exports = { createSpotify };

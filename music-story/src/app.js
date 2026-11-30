@@ -1,7 +1,7 @@
 const express = require('express');
 const crypto = require('node:crypto');
 const path = require('node:path');
-const { openDb, purgeExpired, STORY_TTL_MS } = require('./db');
+const { openDb, purgeExpired, trackExpiry } = require('./db');
 const { createSpotify } = require('./providers/spotify');
 const { createApple } = require('./providers/apple');
 const { createDemo } = require('./providers/demo');
@@ -9,6 +9,7 @@ const { createDemo } = require('./providers/demo');
 const MAX_TRACKS_PER_STORY = 10;
 const COLORS = ['#ff5f6d', '#ffc371', '#4facfe', '#43e97b', '#a18cd1', '#f093fb', '#30cfd0', '#f6d365'];
 const REACTIONS = ['🔥', '❤️', '😭', '🕺', '👀'];
+const MIN_REMAINING_MS = 10 * 60 * 1000; // 残り10分未満の曲は投稿できない
 
 function parseCookies(header = '') {
   const out = {};
@@ -163,6 +164,7 @@ function createApp(options = {}) {
 
   app.delete('/api/connections/:provider', requireUser, (req, res) => {
     db.prepare('DELETE FROM connections WHERE user_id = ? AND provider = ?').run(req.user.id, req.params.provider);
+    if (req.params.provider === 'spotify') db.prepare('DELETE FROM playlist_syncs WHERE user_id = ?').run(req.user.id);
     res.json({ ok: true });
   });
 
@@ -171,7 +173,12 @@ function createApp(options = {}) {
     if (!p) throw Object.assign(new Error('unknown provider'), { status: 400, expose: true });
     const conn = await getConnection(user.id, provider);
     if (!conn) throw Object.assign(new Error(`${provider} が未連携です`), { status: 400, expose: true });
-    return p.recentlyPlayed(provider === 'demo' ? `user-${user.id}` : conn.access_token);
+    const now = Date.now();
+    const tracks = await p.recentlyPlayed(provider === 'demo' ? `user-${user.id}` : conn.access_token);
+    // 再生から24時間以内の曲だけ (失効予定時刻を付けて返す)
+    return tracks
+      .map((t) => ({ ...t, expiresAt: trackExpiry(t, now) }))
+      .filter((t) => t.expiresAt - now >= MIN_REMAINING_MS);
   }
 
   app.get('/api/recent', requireUser, wrap(async (req, res) => {
@@ -248,16 +255,26 @@ function createApp(options = {}) {
          FROM stories s WHERE s.group_id = ? AND s.expires_at > ? ORDER BY s.created_at`
       )
       .all(req.user.id, gid, now);
-    const trackStmt = db.prepare('SELECT * FROM story_tracks WHERE story_id = ? ORDER BY position');
+    const trackStmt = db.prepare('SELECT * FROM story_tracks WHERE story_id = ? AND expires_at > ? ORDER BY position');
     const reactStmt = db.prepare(
       `SELECT r.emoji, r.user_id, u.name FROM reactions r JOIN users u ON u.id = r.user_id WHERE r.story_id = ?`
     );
     for (const s of stories) {
       s.viewed = Boolean(s.viewed);
-      s.tracks = trackStmt.all(s.id).map(rowToTrack);
+      s.tracks = trackStmt.all(s.id, now).map(rowToTrack);
       s.reactions = reactStmt.all(s.id);
     }
-    res.json({ group, members, stories, me: req.user.id, reactions: REACTIONS });
+    const sync = db
+      .prepare('SELECT url, synced_at FROM playlist_syncs WHERE group_id = ? AND user_id = ?')
+      .get(gid, req.user.id);
+    res.json({
+      group,
+      members,
+      stories: stories.filter((s) => s.tracks.length > 0),
+      me: req.user.id,
+      reactions: REACTIONS,
+      sync: sync || null,
+    });
   });
 
   function rowToTrack(r) {
@@ -272,7 +289,20 @@ function createApp(options = {}) {
       isrc: r.isrc,
       externalUrl: r.external_url,
       playedAt: r.played_at,
+      expiresAt: r.expires_at,
     };
+  }
+
+  // グループ内で今も有効な曲 (新しい投稿順、最大100曲)
+  function activeTracks(groupId) {
+    const now = Date.now();
+    return db
+      .prepare(
+        `SELECT t.* FROM story_tracks t JOIN stories s ON s.id = t.story_id
+         WHERE s.group_id = ? AND t.expires_at > ? ORDER BY s.created_at DESC, t.position LIMIT 100`
+      )
+      .all(groupId, now)
+      .map(rowToTrack);
   }
 
   // ---------- ストーリー ----------
@@ -291,18 +321,22 @@ function createApp(options = {}) {
 
     const caption = String(req.body?.caption || '').trim().slice(0, 140) || null;
     const now = Date.now();
+    // ストーリーは最後の曲が消えるまで表示
+    const storyExpires = Math.max(...tracks.map((t) => t.expiresAt));
     const { lastInsertRowid: storyId } = db
       .prepare('INSERT INTO stories (group_id, user_id, caption, created_at, expires_at) VALUES (?, ?, ?, ?, ?)')
-      .run(req.groupId, req.user.id, caption, now, now + STORY_TTL_MS);
+      .run(req.groupId, req.user.id, caption, now, storyExpires);
     const ins = db.prepare(
       `INSERT INTO story_tracks (story_id, position, provider, provider_track_id, title, artist, album,
-         artwork_url, preview_url, isrc, external_url, played_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         artwork_url, preview_url, isrc, external_url, played_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     tracks.forEach((t, i) =>
-      ins.run(storyId, i, t.provider, t.id, t.title, t.artist, t.album, t.artworkUrl, t.previewUrl, t.isrc, t.externalUrl, t.playedAt)
+      ins.run(storyId, i, t.provider, t.id, t.title, t.artist, t.album, t.artworkUrl, t.previewUrl, t.isrc,
+        t.externalUrl, t.playedAt, t.expiresAt)
     );
-    res.json({ id: Number(storyId), expires_at: now + STORY_TTL_MS, tracks: tracks.length });
+    syncGroupSoon(req.groupId);
+    res.json({ id: Number(storyId), expires_at: storyExpires, tracks: tracks.length });
   }));
 
   function storyForMember(storyId, userId) {
@@ -315,7 +349,9 @@ function createApp(options = {}) {
   }
 
   app.delete('/api/stories/:sid', requireUser, (req, res) => {
+    const story = db.prepare('SELECT group_id FROM stories WHERE id = ? AND user_id = ?').get(Number(req.params.sid), req.user.id);
     const r = db.prepare('DELETE FROM stories WHERE id = ? AND user_id = ?').run(Number(req.params.sid), req.user.id);
+    if (story) syncGroupSoon(story.group_id);
     res.status(r.changes ? 200 : 404).json({ ok: Boolean(r.changes) });
   });
 
@@ -349,25 +385,102 @@ function createApp(options = {}) {
     res.json({ ok: true, active: !del.changes });
   });
 
-  // ---------- グループの24時間プレイリストを自分のサービスへ保存 ----------
+  // ---------- 自動更新される Spotify プレイリスト ----------
+  // 有効な曲が変わるたびに (投稿・削除・曲の失効)、各メンバーの Spotify プレイリストの中身を置き換える
+  const syncing = new Set();
+
+  async function syncPlaylist(row) {
+    const key = `${row.group_id}:${row.user_id}`;
+    if (syncing.has(key)) return null;
+    syncing.add(key);
+    try {
+      const conn = await getConnection(row.user_id, 'spotify');
+      if (!conn) {
+        db.prepare('DELETE FROM playlist_syncs WHERE group_id = ? AND user_id = ?').run(row.group_id, row.user_id);
+        return null;
+      }
+      const tracks = activeTracks(row.group_id);
+      const { uris, missing } = await providers.spotify.resolveUris(conn.access_token, tracks);
+      const serialized = JSON.stringify(uris);
+      if (serialized !== row.last_uris) {
+        try {
+          await providers.spotify.replaceItems(conn.access_token, row.playlist_id, uris);
+        } catch (e) {
+          // ユーザーが Spotify 側でプレイリストを削除した
+          if (e.status === 404) {
+            db.prepare('DELETE FROM playlist_syncs WHERE group_id = ? AND user_id = ?').run(row.group_id, row.user_id);
+            return null;
+          }
+          throw e;
+        }
+      }
+      db.prepare('UPDATE playlist_syncs SET last_uris = ?, synced_at = ? WHERE group_id = ? AND user_id = ?').run(
+        serialized,
+        Date.now(),
+        row.group_id,
+        row.user_id
+      );
+      return { added: uris.length, missing };
+    } finally {
+      syncing.delete(key);
+    }
+  }
+
+  async function syncGroup(groupId) {
+    const rows = db.prepare('SELECT * FROM playlist_syncs WHERE group_id = ?').all(groupId);
+    for (const row of rows) await syncPlaylist(row).catch((e) => console.error('sync failed', e.message));
+  }
+
+  function syncGroupSoon(groupId) {
+    setImmediate(() => syncGroup(groupId).catch(() => {}));
+  }
+
+  async function syncAll() {
+    purgeExpired(db);
+    const rows = db.prepare('SELECT * FROM playlist_syncs').all();
+    for (const row of rows) await syncPlaylist(row).catch((e) => console.error('sync failed', e.message));
+  }
+
+  app.post('/api/groups/:id/spotify-sync', requireUser, requireMember, wrap(async (req, res) => {
+    const conn = await getConnection(req.user.id, 'spotify');
+    if (!conn) return res.status(400).json({ error: 'Spotify が未連携です' });
+    let row = db.prepare('SELECT * FROM playlist_syncs WHERE group_id = ? AND user_id = ?').get(req.groupId, req.user.id);
+    if (!row) {
+      const group = db.prepare('SELECT name FROM groups WHERE id = ?').get(req.groupId);
+      const pl = await providers.spotify.createEmptyPlaylist(conn.access_token, {
+        name: `${group.name} · 24h`,
+        description: 'グループのみんなが最近24時間に聴いた曲。再生から24時間で自動的に入れ替わります — Music Story',
+      });
+      db.prepare('INSERT INTO playlist_syncs (group_id, user_id, playlist_id, url) VALUES (?, ?, ?, ?)').run(
+        req.groupId,
+        req.user.id,
+        pl.id,
+        pl.url
+      );
+      row = db.prepare('SELECT * FROM playlist_syncs WHERE group_id = ? AND user_id = ?').get(req.groupId, req.user.id);
+    }
+    const result = (await syncPlaylist({ ...row, last_uris: null })) || { added: 0, missing: 0 };
+    res.json({ url: row.url, ...result });
+  }));
+
+  // 同期を止める (Spotify 上のプレイリストはそのまま残る)
+  app.delete('/api/groups/:id/spotify-sync', requireUser, requireMember, (req, res) => {
+    db.prepare('DELETE FROM playlist_syncs WHERE group_id = ? AND user_id = ?').run(req.groupId, req.user.id);
+    res.json({ ok: true });
+  });
+
+  // Apple Music は API でプレイリストから曲を削除できないため、その時点の曲で1回だけ作成する
   app.post('/api/groups/:id/export', requireUser, requireMember, wrap(async (req, res) => {
-    const provider = String(req.body?.provider || '');
-    if (!['spotify', 'apple'].includes(provider)) return res.status(400).json({ error: '保存先を選んでください' });
-    const conn = await getConnection(req.user.id, provider);
-    if (!conn) return res.status(400).json({ error: `${provider} が未連携です` });
+    const conn = await getConnection(req.user.id, 'apple');
+    if (!conn) return res.status(400).json({ error: 'Apple Music が未連携です' });
     const group = db.prepare('SELECT name FROM groups WHERE id = ?').get(req.groupId);
-    const rows = db
-      .prepare(
-        `SELECT t.* FROM story_tracks t JOIN stories s ON s.id = t.story_id
-         WHERE s.group_id = ? AND s.expires_at > ? ORDER BY s.created_at, t.position`
-      )
-      .all(req.groupId, Date.now());
-    if (rows.length === 0) return res.status(400).json({ error: '24時間以内のストーリーがありません' });
+    const tracks = activeTracks(req.groupId);
+    if (tracks.length === 0) return res.status(400).json({ error: '24時間以内のストーリーがありません' });
     const date = new Date().toLocaleDateString('ja-JP', { timeZone: env.TZ || 'Asia/Tokyo' });
-    const result = await providers[provider].createPlaylist(conn.access_token, {
+    const result = await providers.apple.createPlaylist(conn.access_token, {
       name: `${group.name} の24h (${date})`,
       description: 'グループのみんなが最近聴いていた曲 — Music Story で作成',
-      tracks: rows.map(rowToTrack),
+      tracks,
       storefront: conn.storefront || 'jp',
     });
     res.json(result);
@@ -383,12 +496,13 @@ function createApp(options = {}) {
     res.status(status).json({ error: status >= 500 ? 'サーバーエラーが発生しました' : err.message });
   });
 
-  // 期限切れストーリーの定期削除
+  // 失効した曲の削除と Spotify プレイリストの入れ替えを定期実行 (既定: 5分ごと)
   purgeExpired(db);
-  const timer = setInterval(() => purgeExpired(db), 10 * 60 * 1000);
+  const intervalMs = Number(env.SYNC_INTERVAL_MS) || 5 * 60 * 1000;
+  const timer = setInterval(() => syncAll().catch((e) => console.error(e)), intervalMs);
   timer.unref();
 
-  return { app, db, providers };
+  return { app, db, providers, syncAll };
 }
 
 module.exports = { createApp };
