@@ -1,12 +1,12 @@
 'use strict';
-// Music Story フロントエンド (ビルド不要のバニラ JS)
+// きょうの1曲 フロントエンド (ビルド不要のバニラ JS)
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const view = $('#view');
-const SLIDE_MS = 7000;
-const PROVIDER_LABEL = { spotify: 'Spotify', apple: 'Apple Music', demo: 'デモ' };
+const audio = $('#audio');
+const SLIDE_MS = 15000;
 
-let state = { user: null, connections: [], config: {} };
+let state = { user: null };
 
 // ---------- ユーティリティ ----------
 async function api(path, opts = {}) {
@@ -16,7 +16,7 @@ async function api(path, opts = {}) {
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
   const json = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(json.error || `エラー (${res.status})`);
+  if (!res.ok) throw Object.assign(new Error(json.error || `エラー (${res.status})`), { status: res.status });
   return json;
 }
 
@@ -38,13 +38,13 @@ function hashHue(s) {
   return h % 360;
 }
 
-// アートワークがない曲は曲名から決まるグラデーションで表示
+// 画像が読めない場合もグラデーションが見えるよう、背景に重ねる
 function artStyle(t) {
-  if (t.artworkUrl) return `background-image:url('${esc(t.artworkUrl)}')`;
   const h = hashHue(t.title + t.artist);
-  return `background-image:linear-gradient(135deg,hsl(${h} 80% 60%),hsl(${(h + 70) % 360} 70% 35%))`;
+  const grad = `linear-gradient(135deg,hsl(${h} 80% 60%),hsl(${(h + 70) % 360} 70% 35%))`;
+  return `background-image:${t.artworkUrl ? `url('${esc(t.artworkUrl)}'),` : ''}${grad}`;
 }
-const artLetter = (t) => (t.artworkUrl ? '' : esc([...t.title][0] || '♪'));
+const artLetter = (t) => (t.artworkUrl ? '' : esc([...(t.title || '♪')][0]));
 
 function avatar(u, cls = '') {
   return `<span class="avatar ${cls}" style="background:${esc(u.color)}">${esc([...u.name][0] || '?')}</span>`;
@@ -60,61 +60,130 @@ function timeAgo(ms) {
 function timeLeft(expiresAt) {
   const ms = Math.max(0, expiresAt - Date.now());
   const h = Math.floor(ms / 3600000);
-  const m = Math.floor((ms % 3600000) / 60000);
-  return h > 0 ? `残り${h}時間${m}分` : `残り${m}分`;
+  return h > 0 ? `あと${h}時間` : `あと${Math.floor(ms / 60000)}分`;
 }
 
-function shortLeft(expiresAt) {
-  const ms = Math.max(0, expiresAt - Date.now());
-  return ms >= 3600000 ? `あと${Math.floor(ms / 3600000)}h` : `あと${Math.floor(ms / 60000)}m`;
+function musicLinks(t) {
+  const q = encodeURIComponent(`${t.title} ${t.artist}`);
+  return [
+    t.appleUrl && `<a href="${esc(t.appleUrl)}" target="_blank" rel="noopener">Apple Music</a>`,
+    `<a href="https://open.spotify.com/search/${q}" target="_blank" rel="noopener">Spotify</a>`,
+    `<a href="https://music.youtube.com/search?q=${q}" target="_blank" rel="noopener">YouTube Music</a>`,
+  ]
+    .filter(Boolean)
+    .join('');
 }
 
-function trackRow(t, extra = '') {
-  return `
-    <div class="art" style="${artStyle(t)}">${artLetter(t)}</div>
-    <div class="grow">
-      <div class="t">${esc(t.title)}</div>
-      <div class="a">${esc(t.artist)}${t.album ? ' · ' + esc(t.album) : ''}</div>
-      ${extra}
-    </div>`;
+// ---------- 試聴 (iTunes の30秒プレビュー) ----------
+const player = { key: null, onEnd: null };
+
+function play(key, url, onEnd) {
+  if (!url) return;
+  if (player.key === key && !audio.paused) {
+    audio.pause();
+    player.key = null;
+    syncPlayButtons();
+    return;
+  }
+  audio.src = url;
+  audio.currentTime = 0;
+  audio.play().catch(() => {});
+  player.key = key;
+  player.onEnd = onEnd || null;
+  syncPlayButtons();
+}
+
+function stopAudio() {
+  audio.pause();
+  player.key = null;
+  player.onEnd = null;
+  syncPlayButtons();
+}
+
+audio.addEventListener('ended', () => {
+  const cb = player.onEnd;
+  player.key = null;
+  syncPlayButtons();
+  if (cb) cb();
+});
+
+function syncPlayButtons() {
+  document.querySelectorAll('[data-play]').forEach((b) => {
+    const on = b.dataset.play === player.key && !audio.paused;
+    b.textContent = on ? '❚❚' : '▶';
+    b.classList.toggle('on', on);
+  });
+}
+
+// ---------- 曲の検索 (iTunes Search API をブラウザから直接) ----------
+function normalizeItunes(r) {
+  if (!r || r.kind !== 'song' || !r.trackId) return null;
+  return {
+    trackId: String(r.trackId),
+    title: r.trackName,
+    artist: r.artistName,
+    album: r.collectionName || null,
+    artworkUrl: r.artworkUrl100 ? r.artworkUrl100.replace('100x100bb', '600x600bb') : null,
+    previewUrl: r.previewUrl || null,
+    appleUrl: r.trackViewUrl || null,
+  };
+}
+
+async function searchSongs(term) {
+  if (/^https?:\/\//.test(term.trim())) {
+    return (await api(`/api/resolve?url=${encodeURIComponent(term.trim())}`)).tracks;
+  }
+  const qs = new URLSearchParams({ term, country: 'JP', entity: 'song', limit: '20', lang: 'ja_jp' });
+  const res = await fetch(`https://itunes.apple.com/search?${qs}`);
+  if (!res.ok) throw new Error('検索に失敗しました');
+  return (await res.json()).results.map(normalizeItunes).filter(Boolean);
 }
 
 // ---------- ルーティング ----------
 async function loadMe() {
-  const me = await api('/api/me');
-  state = { user: me.user, connections: me.connections || [], config: me.config };
-  $('#me').innerHTML = me.user
-    ? `${avatar(me.user, 'sm')}<span>${esc(me.user.name)}</span>`
-    : '';
+  const home = await api('/api/home');
+  state.user = home.user;
+  $('#me').innerHTML = home.user ? `<a href="#/me" class="me-link">${avatar(home.user, 'sm')}</a>` : '';
+  return home;
 }
 
 async function route() {
   closeViewer(false);
+  stopAudio();
   const hash = location.hash.slice(1) || '/';
-  if (!state.user) return renderLogin();
   let m;
-  if ((m = hash.match(/^\/g\/(\d+)\/new$/))) return renderCompose(Number(m[1]));
+  if ((m = hash.match(/^\/join\/([A-Za-z0-9]+)$/))) return renderJoin(m[1]);
+  if (!state.user) return renderLogin();
+  if ((m = hash.match(/^\/pick(?:\?g=(\d+))?$/))) return renderPick(m[1] ? Number(m[1]) : null);
   if ((m = hash.match(/^\/g\/(\d+)$/))) return renderGroup(Number(m[1]));
+  if (hash === '/me') return renderMe();
   return renderHome();
 }
 
 window.addEventListener('hashchange', route);
 
-// ---------- ログイン ----------
+async function login(name) {
+  await api('/api/login', { body: { name } });
+  await loadMe();
+}
+
+// ---------- ログイン / 参加 ----------
 function renderLogin() {
   view.innerHTML = `
-    <h1>最近の曲を、24時間だけシェア。</h1>
-    <p class="lead">Spotify や Apple Music で最近聴いた曲を、仲間内のグループにストーリーとして投稿。<br>
-    みんなの曲は24時間限定のグループプレイリストになります。</p>
+    <div class="hero">
+      <div class="hero-icon">🎧</div>
+      <h1>今日いちばん良かった曲、<br>なに？</h1>
+      <p class="lead">毎日1曲だけ、友達とシェア。<br>自分が出すまで、みんなの曲は見えない。<br>24時間で消える。</p>
+    </div>
     <form class="card stack" id="login">
-      <input name="name" placeholder="ニックネーム" maxlength="24" autocomplete="nickname" required />
+      <input name="name" placeholder="ニックネーム" maxlength="20" autocomplete="nickname" required />
       <button class="btn primary block">はじめる</button>
-    </form>`;
+    </form>
+    <p class="note">登録・パスワード不要。友達から招待リンクをもらった人はそのリンクを開いてね</p>`;
   $('#login').onsubmit = async (e) => {
     e.preventDefault();
     try {
-      await api('/api/login', { body: { name: e.target.name.value } });
-      await loadMe();
+      await login(e.target.name.value);
       route();
     } catch (err) {
       toast(err.message);
@@ -122,62 +191,98 @@ function renderLogin() {
   };
 }
 
-// ---------- ホーム ----------
-async function renderHome() {
-  const { groups } = await api('/api/groups');
-  const c = state.connections;
-  const cfg = state.config;
-  const service = (id, desc, button) => `
-    <div class="service card">
-      <span class="dot ${c.includes(id) ? 'on' : ''}"></span>
-      <div class="label">${PROVIDER_LABEL[id]}<small>${desc}</small></div>
-      ${button}
-    </div>`;
-  const toggle = (id, cls) =>
-    c.includes(id)
-      ? `<button class="btn ghost sm" data-disconnect="${id}">解除</button>`
-      : `<button class="btn ${cls} sm" data-connect="${id}">連携する</button>`;
-
+async function renderJoin(code) {
+  let g;
+  try {
+    g = await api(`/api/invite/${code}`);
+  } catch (err) {
+    view.innerHTML = `<div class="empty card">${esc(err.message)}<br><br><a class="btn" href="#/">ホームへ</a></div>`;
+    return;
+  }
   view.innerHTML = `
+    <div class="hero">
+      <div class="hero-icon">💌</div>
+      <h1>「${esc(g.name)}」に<br>招待されました</h1>
+      <p class="lead">${g.member_count}人が参加中。毎日1曲、今日いちばん良かった曲をシェアしよう</p>
+    </div>
+    <form class="card stack" id="join">
+      ${state.user ? '' : '<input name="name" placeholder="ニックネーム" maxlength="20" autocomplete="nickname" required />'}
+      <button class="btn primary block">参加する</button>
+    </form>`;
+  $('#join').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      if (!state.user) await login(e.target.name.value);
+      const joined = await api(`/api/invite/${code}/join`, { method: 'POST' });
+      location.hash = `#/g/${joined.id}`;
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+// ---------- ホーム ----------
+function todayCard(home, groupId) {
+  const p = home.myPost;
+  const pickHref = groupId ? `#/pick?g=${groupId}` : '#/pick';
+  const streak = home.streak ? `<span class="streak">🔥 ${home.streak}日連続</span>` : '';
+  if (!p) {
+    return `
+      <a class="today-cta" href="${pickHref}">
+        <div class="today-label">${streak || '今日まだ投稿していません'}</div>
+        <div class="today-title">🎧 今日の1曲を選ぶ</div>
+        <div class="today-sub">投稿するとみんなの曲が見られます</div>
+      </a>`;
+  }
+  return `
+    <div class="card today-done">
+      <div class="today-label">あなたの今日の1曲 ${streak}</div>
+      <div class="track">
+        <div class="art" style="${artStyle(p)}">${artLetter(p)}</div>
+        <div class="grow"><div class="t">${esc(p.title)}</div><div class="a">${esc(p.artist)}</div></div>
+        ${p.previewUrl ? `<button class="play" data-play="mine" data-url="${esc(p.previewUrl)}">▶</button>` : ''}
+      </div>
+      ${p.caption ? `<div class="caption">${esc(p.caption)}</div>` : ''}
+    </div>`;
+}
+
+function bindPlayButtons(root = view) {
+  root.querySelectorAll('[data-play]').forEach(
+    (b) =>
+      (b.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        play(b.dataset.play, b.dataset.url);
+      })
+  );
+}
+
+async function renderHome() {
+  const home = await loadMe();
+  view.innerHTML = `
+    ${todayCard(home)}
     <h2>グループ</h2>
-    <div id="groups">
-      ${
-        groups.length
-          ? groups
-              .map(
-                (g) => `
+    ${
+      home.groups.length
+        ? home.groups
+            .map(
+              (g) => `
         <a class="group-item" href="#/g/${g.id}">
           <div class="grow">
             <div class="name">${esc(g.name)}</div>
-            <small>${g.member_count}人 · 24h以内のストーリー ${g.active_stories}件</small>
+            <small>今日 ${g.posted_today}/${g.member_count}人が投稿</small>
           </div>
-          ${g.unseen ? `<span class="badge">${g.unseen}</span>` : ''}
+          <div class="progress"><i style="width:${Math.round((g.posted_today / g.member_count) * 100)}%"></i></div>
         </a>`
-              )
-              .join('')
-          : '<div class="empty">まだグループがありません。<br>作成するか、招待コードで参加しましょう。</div>'
-      }
-    </div>
-    <div class="card stack" style="margin-top:16px">
-      <form class="row" id="create"><input class="grow" name="name" placeholder="新しいグループ名" maxlength="40" required /><button class="btn primary">作成</button></form>
-      <form class="row" id="join"><input class="grow" name="code" placeholder="招待コード" maxlength="6" required style="text-transform:uppercase" /><button class="btn">参加</button></form>
-    </div>
-
-    <h2>音楽サービス</h2>
-    <div class="services">
-      ${cfg.spotify ? service('spotify', '最近再生した曲 · プレイリスト保存', toggle('spotify', 'spotify')) : ''}
-      ${cfg.apple ? service('apple', '最近再生した曲 · ライブラリに保存', toggle('apple', 'apple')) : ''}
-      ${service('demo', 'APIキーなしで試せる架空の曲', toggle('demo', ''))}
-      ${
-        !cfg.spotify || !cfg.apple
-          ? `<p class="empty" style="padding:8px">${[!cfg.spotify && 'Spotify', !cfg.apple && 'Apple Music']
-              .filter(Boolean)
-              .join(' / ')} はサーバー側で未設定です (README を参照)</p>`
-          : ''
-      }
-    </div>
-    <p style="text-align:center;margin-top:32px"><button class="btn ghost sm" id="logout">ログアウト</button></p>`;
-
+            )
+            .join('')
+        : '<div class="empty">まだグループがありません。<br>作って友達に招待リンクを送ろう</div>'
+    }
+    <form class="row" id="create" style="margin-top:12px">
+      <input class="grow" name="name" placeholder="新しいグループ名" maxlength="30" required />
+      <button class="btn">作成</button>
+    </form>`;
+  bindPlayButtons();
   $('#create').onsubmit = async (e) => {
     e.preventDefault();
     try {
@@ -187,365 +292,274 @@ async function renderHome() {
       toast(err.message);
     }
   };
-  $('#join').onsubmit = async (e) => {
+}
+
+async function renderMe() {
+  view.innerHTML = `
+    <div class="row"><a href="#/" class="btn ghost sm">←</a><h1 class="grow" style="margin:0">設定</h1></div>
+    <form class="card stack" id="rename" style="margin-top:16px">
+      <label class="note" style="text-align:left;margin:0">ニックネーム</label>
+      <input name="name" value="${esc(state.user.name)}" maxlength="20" required />
+      <button class="btn block">変更</button>
+    </form>
+    <div class="card stack" style="margin-top:16px">
+      <div class="note" style="text-align:left;margin:0">📱 ホーム画面に追加するとアプリのように使えます<br>
+      iPhone: 共有ボタン → 「ホーム画面に追加」</div>
+    </div>
+    <p class="note">ログアウトすると、このアカウントには戻れません</p>
+    <p style="text-align:center"><button class="btn ghost sm" id="logout">ログアウト</button></p>`;
+  $('#rename').onsubmit = async (e) => {
     e.preventDefault();
     try {
-      const g = await api('/api/groups/join', { body: { code: e.target.code.value } });
-      location.hash = `#/g/${g.id}`;
+      await api('/api/me', { method: 'PATCH', body: { name: e.target.name.value } });
+      await loadMe();
+      toast('変更しました');
     } catch (err) {
       toast(err.message);
     }
   };
   $('#logout').onclick = async () => {
+    if (!confirm('ログアウトしますか？このアカウントには戻れません')) return;
     await api('/api/logout', { method: 'POST' });
     await loadMe();
+    location.hash = '#/';
     route();
   };
-  view.querySelectorAll('[data-connect]').forEach((b) => (b.onclick = () => connect(b.dataset.connect)));
-  view.querySelectorAll('[data-disconnect]').forEach(
-    (b) =>
-      (b.onclick = async () => {
-        await api(`/api/connections/${b.dataset.disconnect}`, { method: 'DELETE' });
-        await loadMe();
-        renderHome();
-      })
-  );
 }
 
-// ---------- サービス連携 ----------
-function loadScript(src) {
-  return new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = src;
-    s.async = true;
-    s.onload = resolve;
-    s.onerror = () => reject(new Error('MusicKit の読み込みに失敗しました'));
-    document.head.appendChild(s);
-  });
-}
+// ---------- 曲を選ぶ ----------
+function renderPick(groupId) {
+  const back = groupId ? `#/g/${groupId}` : '#/';
+  view.innerHTML = `
+    <div class="row"><a href="${back}" class="btn ghost sm">←</a><h1 class="grow" style="margin:0">今日の1曲</h1></div>
+    <p class="lead" style="margin-top:8px">今日いちばん良かった曲は？</p>
+    <input id="q" type="search" placeholder="曲名・アーティスト名、または Spotify / Apple Music のリンク" autocomplete="off" enterkeyhint="search" />
+    <ul class="tracks" id="results"><li class="empty">🔍 検索してね</li></ul>
+    <div class="sheet" id="sheet" hidden>
+      <div class="sheet-inner">
+        <div class="track" id="chosen"></div>
+        <textarea id="caption" placeholder="ひとこと（任意）" maxlength="100"></textarea>
+        <div class="row">
+          <button class="btn ghost" id="cancel">戻る</button>
+          <button class="btn primary grow" id="post">これにする</button>
+        </div>
+      </div>
+    </div>`;
+  const q = $('#q');
+  const results = $('#results');
+  let tracks = [];
+  let chosen = null;
+  let seq = 0;
+  q.focus();
 
-async function getMusicKit() {
-  if (!window.MusicKit) {
-    const loaded = new Promise((r) => document.addEventListener('musickitloaded', r, { once: true }));
-    await loadScript('https://js-cdn.music.apple.com/musickit/v3/musickit.js');
-    if (!window.MusicKit) await loaded;
-  }
-  const { token } = await api('/api/apple/developer-token');
-  await MusicKit.configure({ developerToken: token, app: { name: 'Music Story', build: '1.0.0' } });
-  return MusicKit.getInstance();
-}
-
-async function connect(provider) {
-  try {
-    if (provider === 'spotify') {
-      location.href = '/auth/spotify';
-      return;
+  async function doSearch() {
+    const term = q.value.trim();
+    if (!term) return;
+    const my = ++seq;
+    results.innerHTML = '<li class="empty">検索中…</li>';
+    try {
+      const found = await searchSongs(term);
+      if (my !== seq) return;
+      tracks = found;
+      results.innerHTML = tracks.length
+        ? tracks
+            .map(
+              (t, i) => `
+          <li class="track selectable" data-i="${i}">
+            <div class="art" style="${artStyle(t)}">${artLetter(t)}</div>
+            <div class="grow"><div class="t">${esc(t.title)}</div><div class="a">${esc(t.artist)}${t.album ? ' · ' + esc(t.album) : ''}</div></div>
+            ${t.previewUrl ? `<button class="play" data-play="r${t.trackId}" data-url="${esc(t.previewUrl)}">▶</button>` : ''}
+          </li>`
+            )
+            .join('')
+        : '<li class="empty">見つかりませんでした</li>';
+      bindPlayButtons(results);
+      results.querySelectorAll('.track').forEach((li) => (li.onclick = () => choose(tracks[Number(li.dataset.i)])));
+    } catch (err) {
+      if (my === seq) results.innerHTML = `<li class="empty">${esc(err.message)}</li>`;
     }
-    if (provider === 'apple') {
-      const mk = await getMusicKit();
-      const musicUserToken = await mk.authorize();
-      await api('/api/apple/connect', { body: { musicUserToken } });
-    }
-    if (provider === 'demo') await api('/api/demo/connect', { method: 'POST' });
-    await loadMe();
-    toast(`${PROVIDER_LABEL[provider]} と連携しました`);
-    route();
-  } catch (err) {
-    toast(err.message || '連携に失敗しました');
   }
+
+  let timer;
+  q.oninput = () => {
+    clearTimeout(timer);
+    timer = setTimeout(doSearch, /^https?:/.test(q.value) ? 0 : 350);
+  };
+  q.onkeydown = (e) => {
+    if (e.key === 'Enter') {
+      clearTimeout(timer);
+      doSearch();
+    }
+  };
+
+  function choose(t) {
+    chosen = t;
+    $('#chosen').innerHTML = `
+      <div class="art" style="${artStyle(t)}">${artLetter(t)}</div>
+      <div class="grow"><div class="t">${esc(t.title)}</div><div class="a">${esc(t.artist)}</div></div>`;
+    $('#sheet').hidden = false;
+    if (t.previewUrl) play(`r${t.trackId}`, t.previewUrl);
+  }
+  $('#cancel').onclick = () => {
+    $('#sheet').hidden = true;
+    stopAudio();
+  };
+  $('#post').onclick = async () => {
+    const btn = $('#post');
+    btn.disabled = true;
+    try {
+      const r = await api('/api/posts', { body: { trackId: chosen.trackId, caption: $('#caption').value } });
+      toast(r.streak > 1 ? `🔥 ${r.streak}日連続！みんなの曲を見てみよう` : '投稿しました！みんなの曲を見てみよう');
+      location.hash = back;
+    } catch (err) {
+      toast(err.message);
+      btn.disabled = false;
+      if (err.status === 409) location.hash = back;
+    }
+  };
 }
 
-// ---------- グループ画面 ----------
+// ---------- グループ ----------
 let currentGroup = null;
 
 async function renderGroup(id) {
   let data;
+  let home;
   try {
-    data = await api(`/api/groups/${id}`);
+    [data, home] = await Promise.all([api(`/api/groups/${id}`), api('/api/home')]);
   } catch (err) {
     toast(err.message);
     location.hash = '#/';
     return;
   }
   currentGroup = data;
-  const { group, members, stories, me } = data;
-  const memberById = Object.fromEntries(members.map((m) => [m.id, m]));
-
-  // ユーザーごとにストーリーをまとめる (自分を先頭、未読を優先)
-  const byUser = new Map();
-  for (const s of stories) {
-    if (!byUser.has(s.user_id)) byUser.set(s.user_id, []);
-    byUser.get(s.user_id).push(s);
-  }
-  const reels = [...byUser.entries()]
-    .map(([uid, list]) => ({
-      user: memberById[uid],
-      stories: list,
-      seen: uid === me || list.every((s) => s.viewed),
-      latest: Math.max(...list.map((s) => s.created_at)),
-    }))
-    .sort((a, b) => (a.user.id === me ? -1 : b.user.id === me ? 1 : a.seen - b.seen || b.latest - a.latest));
-  data.reels = reels;
-  const mine = byUser.get(me) || [];
-
-  // 24時間プレイリスト = 有効なストーリーの全曲
-  const playlist = [];
-  for (const s of stories) for (const t of s.tracks) playlist.push({ ...t, by: memberById[s.user_id], storyId: s.id });
-  playlist.sort((a, b) => b.expiresAt - a.expiresAt); // 新しく聴かれた曲が上
-
-  const hasSpotify = state.connections.includes('spotify');
-  const hasApple = state.connections.includes('apple');
-  const sync = data.sync;
+  const { group, members, posts, me, unlocked } = data;
+  const byId = Object.fromEntries(members.map((m) => [m.id, m]));
+  const postedIds = new Set(posts.filter((p) => p.day === data.today).map((p) => p.user_id));
+  const visible = posts.filter((p) => !p.locked);
+  // 未読を先に、自分は最後
+  data.slides = [...visible].sort(
+    (a, b) => (a.user_id === me) - (b.user_id === me) || a.viewed - b.viewed || b.created_at - a.created_at
+  );
+  const isOwner = group.created_by === me;
+  const inviteUrl = `${location.origin}/#/join/${group.invite_code}`;
 
   view.innerHTML = `
-    <div class="row"><a href="#/" class="btn ghost sm">←</a><h1 class="grow" style="margin:0">${esc(group.name)}</h1></div>
-    <p class="lead" style="margin-top:8px">${members.length}人 · 招待コード <span class="invite">${esc(group.invite_code)}</span>
-      <button class="btn ghost sm" id="copy">コピー</button></p>
+    <div class="row"><a href="#/" class="btn ghost sm">←</a><h1 class="grow" style="margin:0">${esc(group.name)}</h1>
+      <button class="btn sm primary" id="invite">招待</button></div>
+
+    <div style="margin-top:16px">${unlocked ? '' : todayCard(home, id)}</div>
 
     <div class="rings">
-      <button class="ring-item add" id="add">
-        <span class="ring">${avatar(state.user)}<span class="plus">+</span></span>
-        <span class="who">追加</span>
-      </button>
-      ${reels
-        .map(
-          (r, i) => `
-        <button class="ring-item ${r.seen ? 'seen' : ''}" data-reel="${i}">
-          <span class="ring">${avatar(r.user)}</span>
-          <span class="who">${r.user.id === me ? 'あなた' : esc(r.user.name)}</span>
-          <span class="left">${shortLeft(Math.min(...r.stories.map((s) => s.expires_at)))}</span>
-        </button>`
-        )
-        .join('')}
+      ${posts
+        .map((p) => {
+          const u = byId[p.user_id];
+          if (!u) return '';
+          const cls = p.locked ? 'locked' : p.viewed ? 'seen' : '';
+          return `
+          <button class="ring-item ${cls}" data-post="${p.id}">
+            <span class="ring">${avatar(u)}${p.locked ? '<span class="lock">🔒</span>' : ''}</span>
+            <span class="who">${u.id === me ? 'あなた' : esc(u.name)}</span>
+            <span class="left">${timeAgo(p.created_at)}</span>
+          </button>`;
+        })
+        .join('') || '<div class="empty" style="padding:12px">今日はまだ誰も投稿していません</div>'}
     </div>
 
-    <h2 class="row"><span class="grow">24時間プレイリスト · ${playlist.length}曲</span></h2>
     ${
-      playlist.length
-        ? `<ul class="tracks card">${playlist
-            .map(
-              (t) =>
-                `<li class="track">${trackRow(
-                  t,
-                  `<div class="by">${esc(t.by.name)} が聴いてた <span class="prov">${PROVIDER_LABEL[t.provider]}</span> · ${shortLeft(t.expiresAt)}</div>`
-                )}</li>`
-            )
-            .join('')}</ul>`
-        : `<div class="empty card">まだ誰も投稿していません。<br>最近聴いた曲をシェアしてみましょう 🎧</div>`
-    }
-    <p class="empty" style="padding:8px 0 0;text-align:left;font-size:13px">曲は<b>再生から24時間</b>で自動的に消えます（Apple Music の曲は投稿から24時間）</p>
-
-    ${
-      hasSpotify
-        ? sync
-          ? `<div class="card stack" style="margin-top:12px">
-               <div><b>🔄 Spotify プレイリストを自動更新中</b><br>
-               <small style="color:var(--muted)">曲が追加・失効するたびに中身が入れ替わります${sync.synced_at ? `（最終更新 ${timeAgo(sync.synced_at)}）` : ''}</small></div>
-               <div class="row">
-                 ${sync.url ? `<a class="btn spotify grow" href="${esc(sync.url)}" target="_blank" rel="noopener">Spotify で開く</a>` : ''}
-                 <button class="btn ghost" id="sync-stop">停止</button>
-               </div>
-             </div>`
-          : `<button class="btn spotify block" id="sync-start" style="margin-top:12px">Spotify に自動更新プレイリストを作る</button>`
-        : '<p class="empty" style="padding:8px">Spotify を連携すると、24時間で自動的に入れ替わるプレイリストを作れます</p>'
-    }
-    ${hasApple && playlist.length ? '<button class="btn apple block" id="apple-export" style="margin-top:10px">Apple Music に保存（今の曲で1回だけ）</button>' : ''}
-
-    ${
-      mine.length
-        ? `<h2>あなたのストーリー</h2>
-           <div class="stack">${mine
-             .map(
-               (s) => `
-             <div class="card row">
-               <div class="grow"><div>${s.tracks.length}曲 · 既読 ${s.view_count}人</div>
-               <small style="color:var(--muted)" class="countdown">${timeLeft(s.expires_at)}で消えます</small></div>
-               <button class="btn ghost sm" data-delete="${s.id}">削除</button>
-             </div>`
-             )
-             .join('')}</div>`
+      unlocked && visible.length
+        ? `<h2 class="row"><span class="grow">みんなの1曲</span><button class="btn sm" id="play-all">▶ 全部試聴</button></h2>
+           <ul class="tracks card">${visible
+             .map((p) => {
+               const u = byId[p.user_id];
+               return `<li class="track" data-open="${p.id}">
+                 <div class="art" style="${artStyle(p)}">${artLetter(p)}</div>
+                 <div class="grow"><div class="t">${esc(p.title)}</div><div class="a">${esc(p.artist)}</div>
+                 <div class="by">${u ? esc(u.name) : ''} · ${timeLeft(p.expires_at)}で消える</div></div>
+                 ${p.previewUrl ? `<button class="play" data-play="p${p.id}" data-url="${esc(p.previewUrl)}">▶</button>` : ''}
+               </li>`;
+             })
+             .join('')}</ul>`
         : ''
-    }`;
+    }
 
-  $('#add').onclick = () => (location.hash = `#/g/${id}/new`);
-  $('#copy').onclick = async () => {
+    <h2>メンバー · ${members.length}人</h2>
+    <div class="card">${members
+      .map(
+        (m) => `
+      <div class="member">
+        ${avatar(m, 'sm')}
+        <span class="grow">${esc(m.name)}${m.id === me ? '（あなた）' : ''}${m.id === group.created_by ? ' 👑' : ''}</span>
+        ${m.streak ? `<span class="streak">🔥${m.streak}</span>` : ''}
+        <span class="check-mark">${postedIds.has(m.id) ? '✅' : '・'}</span>
+        ${isOwner && m.id !== me ? `<button class="btn ghost sm" data-kick="${m.id}">外す</button>` : ''}
+      </div>`
+      )
+      .join('')}</div>
+    <p style="text-align:center;margin-top:24px"><button class="btn ghost sm" id="leave">グループを抜ける</button></p>`;
+
+  bindPlayButtons();
+  view.querySelectorAll('[data-post]').forEach(
+    (b) =>
+      (b.onclick = () => {
+        const p = posts.find((x) => x.id === Number(b.dataset.post));
+        if (p.locked) return toast('今日の1曲を投稿すると見られます 🔒');
+        openViewer(data.slides.findIndex((s) => s.id === p.id));
+      })
+  );
+  view.querySelectorAll('[data-open]').forEach(
+    (li) => (li.onclick = () => openViewer(data.slides.findIndex((s) => s.id === Number(li.dataset.open))))
+  );
+  const playAll = $('#play-all');
+  if (playAll) {
+    playAll.onclick = () => {
+      const queue = visible.filter((p) => p.previewUrl);
+      const next = (i) => {
+        if (i >= queue.length) return;
+        play(`p${queue[i].id}`, queue[i].previewUrl, () => next(i + 1));
+      };
+      next(0);
+    };
+  }
+  $('#invite').onclick = async () => {
+    const text = `「${group.name}」で毎日1曲シェアしよう 🎧`;
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: 'きょうの1曲', text, url: inviteUrl });
+        return;
+      } catch (e) {
+        if (e.name === 'AbortError') return;
+      }
+    }
     try {
-      await navigator.clipboard.writeText(group.invite_code);
-      toast('招待コードをコピーしました');
+      await navigator.clipboard.writeText(inviteUrl);
+      toast('招待リンクをコピーしました');
     } catch {
-      toast(group.invite_code);
+      prompt('招待リンク', inviteUrl);
     }
   };
-  view.querySelectorAll('[data-reel]').forEach((b) => (b.onclick = () => openViewer(Number(b.dataset.reel))));
-  view.querySelectorAll('[data-delete]').forEach(
+  view.querySelectorAll('[data-kick]').forEach(
     (b) =>
       (b.onclick = async () => {
-        if (!confirm('このストーリーを削除しますか？')) return;
-        await api(`/api/stories/${b.dataset.delete}`, { method: 'DELETE' });
+        if (!confirm(`${byId[b.dataset.kick].name} をグループから外しますか？`)) return;
+        await api(`/api/groups/${id}/members/${b.dataset.kick}`, { method: 'DELETE' });
         renderGroup(id);
       })
   );
-  const syncStart = $('#sync-start');
-  if (syncStart)
-    syncStart.onclick = async () => {
-      syncStart.disabled = true;
-      syncStart.textContent = '作成中…';
-      try {
-        const r = await api(`/api/groups/${id}/spotify-sync`, { method: 'POST' });
-        toast(`プレイリストを作成しました（${r.added}曲${r.missing ? `・${r.missing}曲は見つからず` : ''}）`);
-        if (r.url) window.open(r.url, '_blank', 'noopener');
-        renderGroup(id);
-      } catch (err) {
-        toast(err.message);
-        syncStart.disabled = false;
-        syncStart.textContent = 'Spotify に自動更新プレイリストを作る';
-      }
-    };
-  const syncStop = $('#sync-stop');
-  if (syncStop)
-    syncStop.onclick = async () => {
-      if (!confirm('自動更新を止めますか？（Spotify のプレイリスト自体は残ります）')) return;
-      await api(`/api/groups/${id}/spotify-sync`, { method: 'DELETE' });
-      renderGroup(id);
-    };
-  const appleBtn = $('#apple-export');
-  if (appleBtn)
-    appleBtn.onclick = async () => {
-      appleBtn.disabled = true;
-      try {
-        const r = await api(`/api/groups/${id}/export`, { method: 'POST' });
-        toast(`${r.added}曲を保存しました${r.missing ? `（${r.missing}曲は見つかりませんでした）` : ''}`);
-      } catch (err) {
-        toast(err.message);
-      } finally {
-        appleBtn.disabled = false;
-      }
-    };
-}
-
-// ---------- 投稿画面 ----------
-async function renderCompose(groupId) {
-  const available = ['spotify', 'apple', 'demo'].filter((p) => state.connections.includes(p));
-  if (!available.length) {
-    view.innerHTML = `
-      <div class="row"><a href="#/g/${groupId}" class="btn ghost sm">←</a><h1 class="grow" style="margin:0">ストーリーを追加</h1></div>
-      <div class="empty card" style="margin-top:16px">先に音楽サービスを連携してください。<br><br><a class="btn primary" href="#/">連携する</a></div>`;
-    return;
-  }
-  let provider = available[0];
-  let tracks = [];
-  const selected = new Set();
-
-  view.innerHTML = `
-    <div class="row"><a href="#/g/${groupId}" class="btn ghost sm">←</a><h1 class="grow" style="margin:0">ストーリーを追加</h1></div>
-    <p class="lead" style="margin-top:8px">最近聴いた曲から選んでください（最大10曲）。各曲は再生から24時間で自動的に消えます。</p>
-    <div class="tabs" id="tabs">${available
-      .map((p) => `<button data-p="${p}" class="${p === provider ? 'on' : ''}">${PROVIDER_LABEL[p]}</button>`)
-      .join('')}</div>
-    <ul class="tracks" id="list"><li class="empty">読み込み中…</li></ul>
-    <textarea id="caption" placeholder="ひとこと（任意）" maxlength="140" style="margin-top:16px"></textarea>
-    <div class="sticky-bottom"><div><button class="btn primary block" id="post" disabled>投稿する</button></div></div>`;
-
-  const list = $('#list');
-  const postBtn = $('#post');
-
-  function update() {
-    postBtn.disabled = selected.size === 0;
-    postBtn.textContent = selected.size ? `${selected.size}曲を投稿する` : '曲を選んでください';
-    list.querySelectorAll('.track').forEach((li) => {
-      const on = selected.has(li.dataset.id);
-      li.classList.toggle('selected', on);
-      li.querySelector('.check').textContent = on ? [...selected].indexOf(li.dataset.id) + 1 : '';
-    });
-  }
-
-  async function load() {
-    list.innerHTML = '<li class="empty">読み込み中…</li>';
-    selected.clear();
-    update();
-    try {
-      ({ tracks } = await api(`/api/recent?provider=${provider}`));
-    } catch (err) {
-      list.innerHTML = `<li class="empty">${esc(err.message)}</li>`;
-      return;
-    }
-    if (!tracks.length) {
-      list.innerHTML = '<li class="empty">最近再生した曲が見つかりませんでした</li>';
-      return;
-    }
-    list.innerHTML = tracks
-      .map(
-        (t) => `<li class="track selectable" data-id="${esc(t.id)}">${trackRow(
-          t,
-          `<div class="by">${t.playedAt ? `${timeAgo(t.playedAt)}に再生 · ` : ''}${timeLeft(t.expiresAt)}で消えます</div>`
-        )}<span class="check"></span></li>`
-      )
-      .join('');
-    list.querySelectorAll('.track').forEach(
-      (li) =>
-        (li.onclick = () => {
-          const tid = li.dataset.id;
-          if (selected.has(tid)) selected.delete(tid);
-          else if (selected.size < 10) selected.add(tid);
-          else toast('最大10曲までです');
-          update();
-        })
-    );
-    update();
-  }
-
-  $('#tabs').onclick = (e) => {
-    const p = e.target.dataset?.p;
-    if (!p || p === provider) return;
-    provider = p;
-    $('#tabs').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.p === p));
-    load();
+  $('#leave').onclick = async () => {
+    if (!confirm('このグループを抜けますか？')) return;
+    await api(`/api/groups/${id}/members/${me}`, { method: 'DELETE' });
+    location.hash = '#/';
   };
-
-  postBtn.onclick = async () => {
-    postBtn.disabled = true;
-    try {
-      await api(`/api/groups/${groupId}/stories`, {
-        body: { provider, trackIds: [...selected], caption: $('#caption').value },
-      });
-      toast('ストーリーを投稿しました 🎉');
-      location.hash = `#/g/${groupId}`;
-    } catch (err) {
-      toast(err.message);
-      postBtn.disabled = false;
-    }
-  };
-
-  load();
 }
 
 // ---------- ストーリービューア ----------
-const viewer = {
-  reelIndex: 0,
-  slides: [],
-  slide: 0,
-  elapsed: 0,
-  last: 0,
-  paused: false,
-  raf: 0,
-  sound: false,
-};
-const audio = $('#v-audio');
+const viewer = { i: 0, elapsed: 0, last: 0, paused: false, raf: 0, sound: true };
 
-function buildSlides(reel) {
-  const slides = [];
-  for (const s of reel.stories) s.tracks.forEach((t, i) => slides.push({ story: s, track: t, first: i === 0 }));
-  return slides;
-}
-
-function openViewer(reelIndex) {
-  viewer.reelIndex = reelIndex;
-  const reel = currentGroup.reels[reelIndex];
-  viewer.slides = buildSlides(reel);
-  // 未読のストーリーから再開
-  const firstUnseen = viewer.slides.findIndex((s) => !s.story.viewed);
-  viewer.slide = reel.user.id !== currentGroup.me && firstUnseen > 0 ? firstUnseen : 0;
-  $('#bars').innerHTML = viewer.slides.map(() => '<div class="bar"><i></i></div>').join('');
+function openViewer(index) {
+  if (index < 0 || !currentGroup) return;
+  viewer.i = index;
+  $('#bars').innerHTML = currentGroup.slides.map(() => '<div class="bar"><i></i></div>').join('');
   $('#viewer').hidden = false;
   document.body.style.overflow = 'hidden';
   showSlide();
@@ -559,112 +573,85 @@ function closeViewer(refresh = true) {
   $('#viewer').hidden = true;
   document.body.style.overflow = '';
   cancelAnimationFrame(viewer.raf);
-  audio.pause();
+  stopAudio();
   if (refresh && currentGroup && location.hash === `#/g/${currentGroup.group.id}`) renderGroup(currentGroup.group.id);
 }
 
 function showSlide() {
-  const { story, track } = viewer.slides[viewer.slide];
-  const reel = currentGroup.reels[viewer.reelIndex];
+  const p = currentGroup.slides[viewer.i];
+  const u = currentGroup.members.find((m) => m.id === p.user_id) || { name: '?', color: '#888' };
   viewer.elapsed = 0;
-  $('#v-avatar').outerHTML = avatar(reel.user, 'sm').replace('<span', '<span id="v-avatar"');
-  $('#v-name').textContent = reel.user.id === currentGroup.me ? 'あなた' : reel.user.name;
-  $('#v-time').textContent = `${track.playedAt ? `${timeAgo(track.playedAt)}に再生` : timeAgo(story.created_at)} · ${timeLeft(track.expiresAt)}`;
-  $('#viewer-bg').style.cssText = artStyle(track);
+  $('#v-avatar').innerHTML = avatar(u, 'sm');
+  $('#v-name').textContent = (u.id === currentGroup.me ? 'あなた' : u.name) + (u.streak ? ` 🔥${u.streak}` : '');
+  $('#v-time').textContent = `${timeAgo(p.created_at)} · ${timeLeft(p.expires_at)}で消える`;
+  $('#viewer-bg').style.cssText = artStyle(p);
   const art = $('#v-art');
-  art.style.cssText = artStyle(track);
-  art.innerHTML = artLetter(track);
-  $('#v-title').textContent = track.title;
-  $('#v-artist').textContent = track.artist;
-  const link = $('#v-link');
-  link.hidden = !track.externalUrl;
-  if (track.externalUrl) {
-    link.href = track.externalUrl;
-    link.textContent = `${PROVIDER_LABEL[track.provider]} で開く ↗`;
-  }
-  $('#v-caption').textContent = story.caption || '';
-  renderReactions(story);
-  [...$('#bars').children].forEach((b, i) => (b.firstChild.style.width = i < viewer.slide ? '100%' : '0'));
-
-  audio.pause();
-  if (track.previewUrl) {
-    audio.src = track.previewUrl;
-    if (viewer.sound) audio.play().catch(() => {});
-  } else {
-    audio.removeAttribute('src');
-  }
-  $('#v-sound').hidden = !track.previewUrl;
-
-  if (!story.viewed && reel.user.id !== currentGroup.me) {
-    story.viewed = true;
-    api(`/api/stories/${story.id}/view`, { method: 'POST' }).catch(() => {});
+  art.style.cssText = artStyle(p);
+  art.innerHTML = artLetter(p);
+  $('#v-title').textContent = p.title;
+  $('#v-artist').textContent = p.artist;
+  $('#v-links').innerHTML = musicLinks(p);
+  $('#v-caption').textContent = p.caption || '';
+  renderReactions(p);
+  [...$('#bars').children].forEach((b, i) => (b.firstChild.style.width = i < viewer.i ? '100%' : '0'));
+  $('#v-sound').hidden = !p.previewUrl;
+  if (p.previewUrl && viewer.sound) play(`v${p.id}`, p.previewUrl);
+  else stopAudio();
+  if (!p.viewed && p.user_id !== currentGroup.me) {
+    p.viewed = true;
+    api(`/api/posts/${p.id}/view`, { method: 'POST' }).catch(() => {});
   }
 }
 
-function renderReactions(story) {
+function renderReactions(p) {
   const box = $('#v-reactions');
-  if (story.user_id === currentGroup.me) {
-    // 自分のストーリーには誰がリアクションしたかを表示
-    box.innerHTML = story.reactions.length
-      ? story.reactions.map((r) => `<button disabled>${r.emoji}<span>${esc(r.name)}</span></button>`).join('')
-      : `<span style="color:#fffa;font-size:13px">既読 ${story.view_count}人</span>`;
+  const me = currentGroup.me;
+  if (p.user_id === me) {
+    box.innerHTML = p.reactions.length
+      ? p.reactions.map((r) => `<button disabled>${r.emoji}<span>${esc(r.name)}</span></button>`).join('')
+      : `<span class="v-seen">既読 ${p.view_count}人</span>`;
     return;
   }
   box.innerHTML = currentGroup.reactions
-    .map((e) => {
-      const on = story.reactions.some((r) => r.emoji === e && r.user_id === currentGroup.me);
-      return `<button class="${on ? 'on' : ''}" data-emoji="${e}">${e}</button>`;
-    })
+    .map((e) => `<button class="${p.reactions.some((r) => r.emoji === e && r.user_id === me) ? 'on' : ''}" data-emoji="${e}">${e}</button>`)
     .join('');
   box.querySelectorAll('button').forEach(
     (b) =>
       (b.onclick = async (ev) => {
         ev.stopPropagation();
         const emoji = b.dataset.emoji;
-        const r = await api(`/api/stories/${story.id}/react`, { body: { emoji } }).catch((err) => toast(err.message));
+        const r = await api(`/api/posts/${p.id}/react`, { body: { emoji } }).catch((err) => toast(err.message));
         if (!r) return;
-        if (r.active) story.reactions.push({ emoji, user_id: currentGroup.me, name: state.user.name });
-        else story.reactions = story.reactions.filter((x) => !(x.emoji === emoji && x.user_id === currentGroup.me));
-        renderReactions(story);
+        if (r.active) p.reactions.push({ emoji, user_id: me, name: state.user.name });
+        else p.reactions = p.reactions.filter((x) => !(x.emoji === emoji && x.user_id === me));
+        renderReactions(p);
       })
   );
-}
-
-function slideDuration() {
-  // プレビュー再生中は30秒、それ以外は7秒
-  return viewer.sound && audio.src && !Number.isNaN(audio.duration) && audio.duration > 0
-    ? audio.duration * 1000
-    : SLIDE_MS;
 }
 
 function tick(now) {
   const dt = now - viewer.last;
   viewer.last = now;
   if (!viewer.paused) viewer.elapsed += dt;
-  const dur = slideDuration();
-  const bar = $('#bars').children[viewer.slide]?.firstChild;
-  if (bar) bar.style.width = `${Math.min(100, (viewer.elapsed / dur) * 100)}%`;
-  if (viewer.elapsed >= dur) next();
+  const bar = $('#bars').children[viewer.i]?.firstChild;
+  if (bar) bar.style.width = `${Math.min(100, (viewer.elapsed / SLIDE_MS) * 100)}%`;
+  if (viewer.elapsed >= SLIDE_MS) next();
   if (!$('#viewer').hidden) viewer.raf = requestAnimationFrame(tick);
 }
 
 function next() {
-  if (viewer.slide < viewer.slides.length - 1) {
-    viewer.slide++;
+  if (viewer.i < currentGroup.slides.length - 1) {
+    viewer.i++;
     showSlide();
-  } else if (viewer.reelIndex < currentGroup.reels.length - 1) {
-    openViewer(viewer.reelIndex + 1);
   } else {
     closeViewer();
   }
 }
 
 function prev() {
-  if (viewer.slide > 0) {
-    viewer.slide--;
+  if (viewer.i > 0) {
+    viewer.i--;
     showSlide();
-  } else if (viewer.reelIndex > 0) {
-    openViewer(viewer.reelIndex - 1);
   } else {
     viewer.elapsed = 0;
   }
@@ -672,18 +659,26 @@ function prev() {
 
 $('#tap-left').onclick = prev;
 $('#tap-right').onclick = next;
-$('#v-close').onclick = closeViewer;
+$('#v-close').onclick = () => closeViewer();
 $('#v-sound').onclick = () => {
   viewer.sound = !viewer.sound;
   $('#v-sound').textContent = viewer.sound ? '🔊' : '🔇';
-  if (viewer.sound && audio.src) audio.play().catch(() => {});
-  else audio.pause();
+  const p = currentGroup.slides[viewer.i];
+  if (viewer.sound && p.previewUrl) play(`v${p.id}`, p.previewUrl);
+  else stopAudio();
 };
-// 長押しで一時停止
 for (const el of [$('#tap-left'), $('#tap-right')]) {
-  el.addEventListener('pointerdown', () => (viewer.paused = true));
-  el.addEventListener('pointerup', () => (viewer.paused = false));
-  el.addEventListener('pointerleave', () => (viewer.paused = false));
+  el.addEventListener('pointerdown', () => {
+    viewer.paused = true;
+    audio.pause();
+  });
+  const resume = () => {
+    if (!viewer.paused) return;
+    viewer.paused = false;
+    if (player.key && viewer.sound) audio.play().catch(() => {});
+  };
+  el.addEventListener('pointerup', resume);
+  el.addEventListener('pointerleave', resume);
 }
 document.addEventListener('keydown', (e) => {
   if ($('#viewer').hidden) return;
@@ -693,11 +688,4 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ---------- 起動 ----------
-(async () => {
-  await loadMe();
-  const params = new URLSearchParams(location.search);
-  if (params.get('connected')) toast(`${PROVIDER_LABEL[params.get('connected')] || ''} と連携しました`);
-  if (params.get('error')) toast('連携に失敗しました');
-  if (params.size) history.replaceState(null, '', '/' + location.hash);
-  route();
-})();
+loadMe().then(route, () => route());

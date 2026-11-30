@@ -4,12 +4,18 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#0c0c14" />
-  <title>Music Story</title>
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="きょうの1曲" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <title>きょうの1曲</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
   <header class="topbar">
-    <a href="#/" class="logo">♪ Music Story</a>
+    <a href="#/" class="logo">🎧 きょうの1曲</a>
     <span id="me" class="me"></span>
   </header>
   <main id="view"></main>
@@ -20,28 +26,28 @@
     <div class="viewer-inner">
       <div class="bars" id="bars"></div>
       <div class="viewer-head">
-        <span class="avatar sm" id="v-avatar"></span>
+        <span id="v-avatar"></span>
         <div>
           <div class="v-name" id="v-name"></div>
           <div class="v-time" id="v-time"></div>
         </div>
-        <button class="icon" id="v-sound" title="プレビュー再生">🔇</button>
+        <button class="icon" id="v-sound" title="音声">🔊</button>
         <button class="icon" id="v-close" title="閉じる">✕</button>
       </div>
       <div class="viewer-art" id="v-art"></div>
       <div class="viewer-meta">
         <div class="v-title" id="v-title"></div>
         <div class="v-artist" id="v-artist"></div>
-        <a class="v-link" id="v-link" target="_blank" rel="noopener"></a>
+        <div class="v-links" id="v-links"></div>
       </div>
       <div class="v-caption" id="v-caption"></div>
       <div class="v-reactions" id="v-reactions"></div>
       <div class="tap left" id="tap-left"></div>
       <div class="tap right" id="tap-right"></div>
     </div>
-    <audio id="v-audio" preload="none"></audio>
   </div>
 
+  <audio id="audio" preload="none"></audio>
   <div id="toast" class="toast" hidden></div>
   <script src="/app.js"></script>
 </body>

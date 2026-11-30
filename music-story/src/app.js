@@ -1,508 +1,344 @@
-const express = require('express');
-const crypto = require('node:crypto');
-const path = require('node:path');
-const { openDb, purgeExpired, trackExpiry } = require('./db');
-const { createSpotify } = require('./providers/spotify');
-const { createApple } = require('./providers/apple');
-const { createDemo } = require('./providers/demo');
+import { Hono } from 'hono';
+import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
+import { createItunes } from './itunes.js';
+import { jstDay, addDays, streak, DAY_MS } from './time.js';
 
-const MAX_TRACKS_PER_STORY = 10;
 const COLORS = ['#ff5f6d', '#ffc371', '#4facfe', '#43e97b', '#a18cd1', '#f093fb', '#30cfd0', '#f6d365'];
-const REACTIONS = ['🔥', '❤️', '😭', '🕺', '👀'];
-const MIN_REMAINING_MS = 10 * 60 * 1000; // 残り10分未満の曲は投稿できない
+export const REACTIONS = ['🔥', '❤️', '😭', '🕺', '👀'];
 
-function parseCookies(header = '') {
-  const out = {};
-  for (const part of header.split(';')) {
-    const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
-  }
-  return out;
+// ---------- DB ヘルパー (D1) ----------
+const one = (db, sql, ...args) => db.prepare(sql).bind(...args).first();
+const all = async (db, sql, ...args) => (await db.prepare(sql).bind(...args).all()).results;
+const run = (db, sql, ...args) => db.prepare(sql).bind(...args).run();
+
+function randomString(len, alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789') {
+  const bytes = crypto.getRandomValues(new Uint8Array(len));
+  return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
 }
 
-function inviteCode() {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  return Array.from(crypto.randomBytes(6), (b) => alphabet[b % alphabet.length]).join('');
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
 }
 
-function createApp(options = {}) {
-  const env = options.env || process.env;
-  const db = options.db || openDb(env.DB_FILE || path.join(__dirname, '..', 'data', 'app.db'));
-  const baseUrl = env.BASE_URL || 'http://127.0.0.1:3000';
-  const secureCookie = baseUrl.startsWith('https://');
+export async function purgeExpired(db, now = Date.now()) {
+  const r = await run(db, 'DELETE FROM posts WHERE expires_at <= ?', now);
+  return r.meta.changes;
+}
 
-  const providers = {
-    spotify: createSpotify({
-      clientId: env.SPOTIFY_CLIENT_ID,
-      clientSecret: env.SPOTIFY_CLIENT_SECRET,
-      redirectUri: `${baseUrl}/auth/spotify/callback`,
-    }),
-    apple: createApple({
-      teamId: env.APPLE_TEAM_ID,
-      keyId: env.APPLE_KEY_ID,
-      privateKey: env.APPLE_PRIVATE_KEY,
-    }),
-    demo: createDemo(),
-  };
-  if (options.providers) Object.assign(providers, options.providers);
+async function streaksFor(db, userIds, today) {
+  if (!userIds.length) return {};
+  const since = addDays(today, -400);
+  const rows = await all(
+    db,
+    `SELECT user_id, day FROM post_days WHERE day >= ? AND user_id IN (${userIds.map(() => '?').join(',')})`,
+    since,
+    ...userIds
+  );
+  const byUser = {};
+  for (const r of rows) (byUser[r.user_id] ||= []).push(r.day);
+  return Object.fromEntries(userIds.map((id) => [id, streak(byUser[id] || [], today)]));
+}
 
-  const app = express();
-  app.use(express.json({ limit: '100kb' }));
+const postToJson = (p) => ({
+  id: p.id,
+  user_id: p.user_id,
+  day: p.day,
+  trackId: p.track_id,
+  title: p.title,
+  artist: p.artist,
+  album: p.album,
+  artworkUrl: p.artwork_url,
+  previewUrl: p.preview_url,
+  appleUrl: p.apple_url,
+  caption: p.caption,
+  created_at: p.created_at,
+  expires_at: p.expires_at,
+});
 
-  // ---------- 認証 (MVP: 名前だけのセッション) ----------
-  function setCookie(res, name, value, maxAgeSec) {
-    const parts = [`${name}=${encodeURIComponent(value)}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAgeSec}`];
-    if (secureCookie) parts.push('Secure');
-    res.append('Set-Cookie', parts.join('; '));
-  }
+export function createApp({ itunes: itunesOverride } = {}) {
+  const app = new Hono();
+  const itunes = itunesOverride || createItunes();
 
-  app.use((req, _res, next) => {
-    req.cookies = parseCookies(req.headers.cookie);
-    const token = req.cookies.sid;
+  // セッション
+  app.use('/api/*', async (c, next) => {
+    const token = getCookie(c, 'sid');
     if (token) {
-      req.user = db
-        .prepare('SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?')
-        .get(token);
+      c.set('user', await one(c.env.DB, 'SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?', token));
     }
-    next();
+    await next();
   });
 
-  const requireUser = (req, res, next) =>
-    req.user ? next() : res.status(401).json({ error: 'ログインが必要です' });
+  const auth = (c) => {
+    const user = c.get('user');
+    if (!user) throw new HttpError(401, 'ログインが必要です');
+    return user;
+  };
 
-  const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+  async function requireMember(c) {
+    const user = auth(c);
+    const gid = Number(c.req.param('id'));
+    const m = await one(c.env.DB, 'SELECT 1 AS ok FROM group_members WHERE group_id = ? AND user_id = ?', gid, user.id);
+    if (!m) throw new HttpError(404, 'グループが見つかりません');
+    return { user, gid };
+  }
 
-  app.post('/api/login', (req, res) => {
-    const name = String(req.body?.name || '').trim().slice(0, 24);
-    if (!name) return res.status(400).json({ error: '名前を入力してください' });
+  app.onError((err, c) => {
+    if (err instanceof HttpError) return c.json({ error: err.message }, err.status);
+    console.error(err);
+    return c.json({ error: 'サーバーエラーが発生しました' }, 500);
+  });
+
+  const body = async (c) => c.req.json().catch(() => ({}));
+
+  // ---------- アカウント (ニックネームだけ) ----------
+  app.post('/api/login', async (c) => {
+    const name = String((await body(c)).name || '').trim().slice(0, 20);
+    if (!name) throw new HttpError(400, 'ニックネームを入力してください');
     const now = Date.now();
-    const color = COLORS[Math.floor(Math.random() * COLORS.length)];
-    const { lastInsertRowid: userId } = db
-      .prepare('INSERT INTO users (name, color, created_at) VALUES (?, ?, ?)')
-      .run(name, color, now);
-    const token = crypto.randomBytes(24).toString('hex');
-    db.prepare('INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)').run(token, userId, now);
-    setCookie(res, 'sid', token, 60 * 60 * 24 * 365);
-    res.json({ id: Number(userId), name, color });
+    const color = COLORS[crypto.getRandomValues(new Uint8Array(1))[0] % COLORS.length];
+    const user = await one(c.env.DB, 'INSERT INTO users (name, color, created_at) VALUES (?, ?, ?) RETURNING id, name, color', name, color, now);
+    const token = randomString(40, 'abcdefghijklmnopqrstuvwxyz0123456789');
+    await run(c.env.DB, 'INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)', token, user.id, now);
+    setCookie(c, 'sid', token, {
+      path: '/',
+      httpOnly: true,
+      sameSite: 'Lax',
+      secure: new URL(c.req.url).protocol === 'https:',
+      maxAge: 60 * 60 * 24 * 400,
+    });
+    return c.json(user);
   });
 
-  app.post('/api/logout', (req, res) => {
-    if (req.cookies.sid) db.prepare('DELETE FROM sessions WHERE token = ?').run(req.cookies.sid);
-    setCookie(res, 'sid', '', 0);
-    res.json({ ok: true });
+  app.post('/api/logout', async (c) => {
+    const token = getCookie(c, 'sid');
+    if (token) await run(c.env.DB, 'DELETE FROM sessions WHERE token = ?', token);
+    deleteCookie(c, 'sid', { path: '/' });
+    return c.json({ ok: true });
   });
 
-  app.get('/api/me', (req, res) => {
-    const config = { spotify: providers.spotify.enabled, apple: providers.apple.enabled, demo: true };
-    if (!req.user) return res.json({ user: null, config });
-    const connections = db
-      .prepare('SELECT provider FROM connections WHERE user_id = ?')
-      .all(req.user.id)
-      .map((r) => r.provider);
-    res.json({ user: { id: req.user.id, name: req.user.name, color: req.user.color }, connections, config });
+  app.patch('/api/me', async (c) => {
+    const user = auth(c);
+    const name = String((await body(c)).name || '').trim().slice(0, 20);
+    if (!name) throw new HttpError(400, 'ニックネームを入力してください');
+    await run(c.env.DB, 'UPDATE users SET name = ? WHERE id = ?', name, user.id);
+    return c.json({ ok: true });
   });
 
-  // ---------- 音楽サービス連携 ----------
-  function saveConnection(userId, provider, { accessToken = null, refreshToken = null, expiresAt = null, storefront = null }) {
-    db.prepare(
-      `INSERT INTO connections (user_id, provider, access_token, refresh_token, expires_at, storefront)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT (user_id, provider) DO UPDATE SET
-         access_token = excluded.access_token,
-         refresh_token = COALESCE(excluded.refresh_token, connections.refresh_token),
-         expires_at = excluded.expires_at,
-         storefront = excluded.storefront`
-    ).run(userId, provider, accessToken, refreshToken, expiresAt, storefront);
-  }
-
-  async function getConnection(userId, provider) {
-    const conn = db.prepare('SELECT * FROM connections WHERE user_id = ? AND provider = ?').get(userId, provider);
-    if (!conn) return null;
-    if (provider === 'spotify' && conn.expires_at && conn.expires_at < Date.now()) {
-      const t = await providers.spotify.refresh(conn.refresh_token);
-      saveConnection(userId, 'spotify', t);
-      return { ...conn, access_token: t.accessToken };
-    }
-    return conn;
-  }
-
-  app.get('/auth/spotify', requireUser, (req, res) => {
-    if (!providers.spotify.enabled) return res.status(400).send('Spotify is not configured');
-    const state = crypto.randomBytes(16).toString('hex');
-    setCookie(res, 'sp_state', state, 600);
-    res.redirect(providers.spotify.authUrl(state));
-  });
-
-  app.get('/auth/spotify/callback', requireUser, wrap(async (req, res) => {
-    const { code, state, error } = req.query;
-    setCookie(res, 'sp_state', '', 0);
-    if (error || !code || !state || state !== req.cookies.sp_state) {
-      return res.redirect('/?error=spotify');
-    }
-    const t = await providers.spotify.exchangeCode(String(code));
-    saveConnection(req.user.id, 'spotify', t);
-    res.redirect('/?connected=spotify');
-  }));
-
-  app.get('/api/apple/developer-token', requireUser, (req, res) => {
-    if (!providers.apple.enabled) return res.status(400).json({ error: 'Apple Music は未設定です' });
-    res.json({ token: providers.apple.developerToken() });
-  });
-
-  app.post('/api/apple/connect', requireUser, wrap(async (req, res) => {
-    const userToken = String(req.body?.musicUserToken || '');
-    if (!userToken) return res.status(400).json({ error: 'musicUserToken が必要です' });
-    const storefront = await providers.apple.storefront(userToken);
-    saveConnection(req.user.id, 'apple', { accessToken: userToken, storefront });
-    res.json({ ok: true, storefront });
-  }));
-
-  app.post('/api/demo/connect', requireUser, (req, res) => {
-    saveConnection(req.user.id, 'demo', {});
-    res.json({ ok: true });
-  });
-
-  app.delete('/api/connections/:provider', requireUser, (req, res) => {
-    db.prepare('DELETE FROM connections WHERE user_id = ? AND provider = ?').run(req.user.id, req.params.provider);
-    if (req.params.provider === 'spotify') db.prepare('DELETE FROM playlist_syncs WHERE user_id = ?').run(req.user.id);
-    res.json({ ok: true });
-  });
-
-  async function recentFor(user, provider) {
-    const p = providers[provider];
-    if (!p) throw Object.assign(new Error('unknown provider'), { status: 400, expose: true });
-    const conn = await getConnection(user.id, provider);
-    if (!conn) throw Object.assign(new Error(`${provider} が未連携です`), { status: 400, expose: true });
+  // ---------- ホーム ----------
+  app.get('/api/home', async (c) => {
+    const user = c.get('user');
+    if (!user) return c.json({ user: null });
+    const db = c.env.DB;
     const now = Date.now();
-    const tracks = await p.recentlyPlayed(provider === 'demo' ? `user-${user.id}` : conn.access_token);
-    // 再生から24時間以内の曲だけ (失効予定時刻を付けて返す)
-    return tracks
-      .map((t) => ({ ...t, expiresAt: trackExpiry(t, now) }))
-      .filter((t) => t.expiresAt - now >= MIN_REMAINING_MS);
+    const today = jstDay(now);
+    const myPost = await one(db, 'SELECT * FROM posts WHERE user_id = ? AND day = ? AND expires_at > ?', user.id, today, now);
+    const groups = await all(
+      db,
+      `SELECT g.id, g.name,
+         (SELECT COUNT(*) FROM group_members m2 WHERE m2.group_id = g.id) AS member_count,
+         (SELECT COUNT(*) FROM group_members m3 JOIN posts p ON p.user_id = m3.user_id
+            WHERE m3.group_id = g.id AND p.day = ? AND p.expires_at > ?) AS posted_today
+       FROM groups g JOIN group_members m ON m.group_id = g.id
+       WHERE m.user_id = ? ORDER BY m.joined_at DESC`,
+      today,
+      now,
+      user.id
+    );
+    const streaks = await streaksFor(db, [user.id], today);
+    return c.json({
+      user: { id: user.id, name: user.name, color: user.color },
+      today,
+      myPost: myPost ? postToJson(myPost) : null,
+      streak: streaks[user.id],
+      groups,
+    });
+  });
+
+  // ---------- 曲の投稿 ----------
+  app.get('/api/resolve', async (c) => {
+    auth(c);
+    const url = String(c.req.query('url') || '');
+    return c.json({ tracks: await itunes.resolveLink(url) });
+  });
+
+  app.post('/api/posts', async (c) => {
+    const user = auth(c);
+    const db = c.env.DB;
+    const b = await body(c);
+    const now = Date.now();
+    const today = jstDay(now);
+    const existing = await one(db, 'SELECT id FROM posts WHERE user_id = ? AND day = ?', user.id, today);
+    if (existing) throw new HttpError(409, '今日の1曲はもう投稿済みです');
+    // 改ざん防止: 曲情報はクライアントから受け取らず、iTunes から取り直す
+    const track = await itunes.lookup(b.trackId);
+    if (!track) throw new HttpError(400, '曲が見つかりませんでした');
+    const caption = String(b.caption || '').trim().slice(0, 100) || null;
+    const post = await one(
+      db,
+      `INSERT INTO posts (user_id, day, track_id, title, artist, album, artwork_url, preview_url, apple_url, caption, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+      user.id,
+      today,
+      track.trackId,
+      track.title,
+      track.artist,
+      track.album,
+      track.artworkUrl,
+      track.previewUrl,
+      track.appleUrl,
+      caption,
+      now,
+      now + DAY_MS
+    );
+    await run(db, 'INSERT OR IGNORE INTO post_days (user_id, day) VALUES (?, ?)', user.id, today);
+    const streaks = await streaksFor(db, [user.id], today);
+    return c.json({ post: postToJson(post), streak: streaks[user.id] });
+  });
+
+  // 今日の投稿を取り消す (選び直し用)。連続記録の日付は残す
+  app.delete('/api/posts/today', async (c) => {
+    const user = auth(c);
+    const r = await run(c.env.DB, 'DELETE FROM posts WHERE user_id = ? AND day = ?', user.id, jstDay());
+    return c.json({ ok: r.meta.changes > 0 });
+  });
+
+  // 投稿が自分と同じグループのメンバーのもので、自分が今日投稿済みなら閲覧可
+  async function visiblePost(c) {
+    const user = auth(c);
+    const db = c.env.DB;
+    const now = Date.now();
+    const post = await one(
+      db,
+      `SELECT p.* FROM posts p WHERE p.id = ? AND p.expires_at > ? AND EXISTS (
+         SELECT 1 FROM group_members a JOIN group_members b ON a.group_id = b.group_id
+         WHERE a.user_id = ? AND b.user_id = p.user_id)`,
+      Number(c.req.param('pid')),
+      now,
+      user.id
+    );
+    if (!post) throw new HttpError(404, '投稿は期限切れです');
+    if (post.user_id !== user.id) {
+      const mine = await one(db, 'SELECT 1 AS ok FROM posts WHERE user_id = ? AND day = ?', user.id, jstDay(now));
+      if (!mine) throw new HttpError(403, '今日の1曲を投稿すると見られます');
+    }
+    return { user, post };
   }
 
-  app.get('/api/recent', requireUser, wrap(async (req, res) => {
-    res.json({ tracks: await recentFor(req.user, String(req.query.provider || '')) });
-  }));
+  app.post('/api/posts/:pid/view', async (c) => {
+    const { user, post } = await visiblePost(c);
+    if (post.user_id !== user.id) {
+      await run(c.env.DB, 'INSERT OR IGNORE INTO post_views (post_id, user_id, viewed_at) VALUES (?, ?, ?)', post.id, user.id, Date.now());
+    }
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/posts/:pid/react', async (c) => {
+    const { user, post } = await visiblePost(c);
+    const emoji = String((await body(c)).emoji || '');
+    if (!REACTIONS.includes(emoji)) throw new HttpError(400, 'invalid reaction');
+    const del = await run(c.env.DB, 'DELETE FROM reactions WHERE post_id = ? AND user_id = ? AND emoji = ?', post.id, user.id, emoji);
+    if (!del.meta.changes) {
+      await run(c.env.DB, 'INSERT INTO reactions (post_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)', post.id, user.id, emoji, Date.now());
+    }
+    return c.json({ active: !del.meta.changes });
+  });
 
   // ---------- グループ ----------
-  function membership(groupId, userId) {
-    return db.prepare('SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?').get(groupId, userId);
-  }
-
-  const requireMember = (req, res, next) => {
-    const gid = Number(req.params.id);
-    if (!membership(gid, req.user.id)) return res.status(404).json({ error: 'グループが見つかりません' });
-    req.groupId = gid;
-    next();
-  };
-
-  app.get('/api/groups', requireUser, (req, res) => {
+  app.post('/api/groups', async (c) => {
+    const user = auth(c);
+    const name = String((await body(c)).name || '').trim().slice(0, 30);
+    if (!name) throw new HttpError(400, 'グループ名を入力してください');
     const now = Date.now();
-    const groups = db
-      .prepare(
-        `SELECT g.id, g.name, g.invite_code,
-           (SELECT COUNT(*) FROM group_members m2 WHERE m2.group_id = g.id) AS member_count,
-           (SELECT COUNT(*) FROM stories s WHERE s.group_id = g.id AND s.expires_at > ?) AS active_stories,
-           (SELECT COUNT(*) FROM stories s WHERE s.group_id = g.id AND s.expires_at > ? AND s.user_id != ?
-              AND NOT EXISTS (SELECT 1 FROM story_views v WHERE v.story_id = s.id AND v.user_id = ?)) AS unseen
-         FROM groups g JOIN group_members m ON m.group_id = g.id
-         WHERE m.user_id = ? ORDER BY g.created_at DESC`
-      )
-      .all(now, now, req.user.id, req.user.id, req.user.id);
-    res.json({ groups });
+    const g = await one(
+      c.env.DB,
+      'INSERT INTO groups (name, invite_code, created_by, created_at) VALUES (?, ?, ?, ?) RETURNING id, name, invite_code',
+      name,
+      randomString(10),
+      user.id,
+      now
+    );
+    await run(c.env.DB, 'INSERT INTO group_members (group_id, user_id, joined_at) VALUES (?, ?, ?)', g.id, user.id, now);
+    return c.json(g);
   });
 
-  app.post('/api/groups', requireUser, (req, res) => {
-    const name = String(req.body?.name || '').trim().slice(0, 40);
-    if (!name) return res.status(400).json({ error: 'グループ名を入力してください' });
+  // 招待リンクのプレビュー (未ログインでもグループ名だけ見られる)
+  app.get('/api/invite/:code', async (c) => {
+    const g = await one(
+      c.env.DB,
+      `SELECT g.name, (SELECT COUNT(*) FROM group_members m WHERE m.group_id = g.id) AS member_count
+       FROM groups g WHERE g.invite_code = ?`,
+      c.req.param('code').toUpperCase()
+    );
+    if (!g) throw new HttpError(404, '招待リンクが無効です');
+    return c.json(g);
+  });
+
+  app.post('/api/invite/:code/join', async (c) => {
+    const user = auth(c);
+    const g = await one(c.env.DB, 'SELECT id, name FROM groups WHERE invite_code = ?', c.req.param('code').toUpperCase());
+    if (!g) throw new HttpError(404, '招待リンクが無効です');
+    await run(c.env.DB, 'INSERT OR IGNORE INTO group_members (group_id, user_id, joined_at) VALUES (?, ?, ?)', g.id, user.id, Date.now());
+    return c.json(g);
+  });
+
+  app.get('/api/groups/:id', async (c) => {
+    const { user, gid } = await requireMember(c);
+    const db = c.env.DB;
     const now = Date.now();
-    const code = inviteCode();
-    const { lastInsertRowid: id } = db
-      .prepare('INSERT INTO groups (name, invite_code, created_by, created_at) VALUES (?, ?, ?, ?)')
-      .run(name, code, req.user.id, now);
-    db.prepare('INSERT INTO group_members (group_id, user_id, joined_at) VALUES (?, ?, ?)').run(id, req.user.id, now);
-    res.json({ id: Number(id), name, invite_code: code });
-  });
-
-  app.post('/api/groups/join', requireUser, (req, res) => {
-    const code = String(req.body?.code || '').trim().toUpperCase();
-    const group = db.prepare('SELECT * FROM groups WHERE invite_code = ?').get(code);
-    if (!group) return res.status(404).json({ error: '招待コードが見つかりません' });
-    db.prepare('INSERT OR IGNORE INTO group_members (group_id, user_id, joined_at) VALUES (?, ?, ?)').run(
-      group.id,
-      req.user.id,
-      Date.now()
+    const today = jstDay(now);
+    const group = await one(db, 'SELECT id, name, invite_code, created_by FROM groups WHERE id = ?', gid);
+    const members = await all(
+      db,
+      `SELECT u.id, u.name, u.color FROM group_members m JOIN users u ON u.id = m.user_id
+       WHERE m.group_id = ? ORDER BY m.joined_at`,
+      gid
     );
-    res.json({ id: group.id, name: group.name });
-  });
+    const streaks = await streaksFor(db, members.map((m) => m.id), today);
+    for (const m of members) m.streak = streaks[m.id];
 
-  app.get('/api/groups/:id', requireUser, requireMember, (req, res) => {
-    const now = Date.now();
-    const gid = req.groupId;
-    const group = db.prepare('SELECT id, name, invite_code FROM groups WHERE id = ?').get(gid);
-    const members = db
-      .prepare(
-        `SELECT u.id, u.name, u.color FROM group_members m JOIN users u ON u.id = m.user_id
-         WHERE m.group_id = ? ORDER BY m.joined_at`
-      )
-      .all(gid);
-    const stories = db
-      .prepare(
-        `SELECT s.id, s.user_id, s.caption, s.created_at, s.expires_at,
-           EXISTS (SELECT 1 FROM story_views v WHERE v.story_id = s.id AND v.user_id = ?) AS viewed,
-           (SELECT COUNT(*) FROM story_views v WHERE v.story_id = s.id) AS view_count
-         FROM stories s WHERE s.group_id = ? AND s.expires_at > ? ORDER BY s.created_at`
-      )
-      .all(req.user.id, gid, now);
-    const trackStmt = db.prepare('SELECT * FROM story_tracks WHERE story_id = ? AND expires_at > ? ORDER BY position');
-    const reactStmt = db.prepare(
-      `SELECT r.emoji, r.user_id, u.name FROM reactions r JOIN users u ON u.id = r.user_id WHERE r.story_id = ?`
+    const unlocked = Boolean(await one(db, 'SELECT 1 AS ok FROM posts WHERE user_id = ? AND day = ?', user.id, today));
+    const rows = await all(
+      db,
+      `SELECT p.*, EXISTS (SELECT 1 FROM post_views v WHERE v.post_id = p.id AND v.user_id = ?) AS viewed,
+         (SELECT COUNT(*) FROM post_views v WHERE v.post_id = p.id) AS view_count
+       FROM posts p JOIN group_members m ON m.user_id = p.user_id AND m.group_id = ?
+       WHERE p.expires_at > ? ORDER BY p.created_at DESC`,
+      user.id,
+      gid,
+      now
     );
-    for (const s of stories) {
-      s.viewed = Boolean(s.viewed);
-      s.tracks = trackStmt.all(s.id, now).map(rowToTrack);
-      s.reactions = reactStmt.all(s.id);
-    }
-    const sync = db
-      .prepare('SELECT url, synced_at FROM playlist_syncs WHERE group_id = ? AND user_id = ?')
-      .get(gid, req.user.id);
-    res.json({
-      group,
-      members,
-      stories: stories.filter((s) => s.tracks.length > 0),
-      me: req.user.id,
-      reactions: REACTIONS,
-      sync: sync || null,
-    });
-  });
-
-  function rowToTrack(r) {
-    return {
-      provider: r.provider,
-      id: r.provider_track_id,
-      title: r.title,
-      artist: r.artist,
-      album: r.album,
-      artworkUrl: r.artwork_url,
-      previewUrl: r.preview_url,
-      isrc: r.isrc,
-      externalUrl: r.external_url,
-      playedAt: r.played_at,
-      expiresAt: r.expires_at,
-    };
-  }
-
-  // グループ内で今も有効な曲 (新しい投稿順、最大100曲)
-  function activeTracks(groupId) {
-    const now = Date.now();
-    return db
-      .prepare(
-        `SELECT t.* FROM story_tracks t JOIN stories s ON s.id = t.story_id
-         WHERE s.group_id = ? AND t.expires_at > ? ORDER BY s.created_at DESC, t.position LIMIT 100`
-      )
-      .all(groupId, now)
-      .map(rowToTrack);
-  }
-
-  // ---------- ストーリー ----------
-  app.post('/api/groups/:id/stories', requireUser, requireMember, wrap(async (req, res) => {
-    const provider = String(req.body?.provider || '');
-    const ids = Array.isArray(req.body?.trackIds) ? req.body.trackIds.map(String) : [];
-    if (ids.length === 0) return res.status(400).json({ error: '曲を1曲以上選んでください' });
-    if (ids.length > MAX_TRACKS_PER_STORY) {
-      return res.status(400).json({ error: `1つのストーリーは最大${MAX_TRACKS_PER_STORY}曲です` });
-    }
-    // 「本当に最近聴いた曲」だけを投稿できるよう、サーバー側で再取得して照合する
-    const recent = await recentFor(req.user, provider);
-    const byId = new Map(recent.map((t) => [t.id, t]));
-    const tracks = ids.map((id) => byId.get(id)).filter(Boolean);
-    if (tracks.length === 0) return res.status(400).json({ error: '最近再生した曲から選んでください' });
-
-    const caption = String(req.body?.caption || '').trim().slice(0, 140) || null;
-    const now = Date.now();
-    // ストーリーは最後の曲が消えるまで表示
-    const storyExpires = Math.max(...tracks.map((t) => t.expiresAt));
-    const { lastInsertRowid: storyId } = db
-      .prepare('INSERT INTO stories (group_id, user_id, caption, created_at, expires_at) VALUES (?, ?, ?, ?, ?)')
-      .run(req.groupId, req.user.id, caption, now, storyExpires);
-    const ins = db.prepare(
-      `INSERT INTO story_tracks (story_id, position, provider, provider_track_id, title, artist, album,
-         artwork_url, preview_url, isrc, external_url, played_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    tracks.forEach((t, i) =>
-      ins.run(storyId, i, t.provider, t.id, t.title, t.artist, t.album, t.artworkUrl, t.previewUrl, t.isrc,
-        t.externalUrl, t.playedAt, t.expiresAt)
-    );
-    syncGroupSoon(req.groupId);
-    res.json({ id: Number(storyId), expires_at: storyExpires, tracks: tracks.length });
-  }));
-
-  function storyForMember(storyId, userId) {
-    return db
-      .prepare(
-        `SELECT s.* FROM stories s JOIN group_members m ON m.group_id = s.group_id AND m.user_id = ?
-         WHERE s.id = ? AND s.expires_at > ?`
-      )
-      .get(userId, storyId, Date.now());
-  }
-
-  app.delete('/api/stories/:sid', requireUser, (req, res) => {
-    const story = db.prepare('SELECT group_id FROM stories WHERE id = ? AND user_id = ?').get(Number(req.params.sid), req.user.id);
-    const r = db.prepare('DELETE FROM stories WHERE id = ? AND user_id = ?').run(Number(req.params.sid), req.user.id);
-    if (story) syncGroupSoon(story.group_id);
-    res.status(r.changes ? 200 : 404).json({ ok: Boolean(r.changes) });
-  });
-
-  app.post('/api/stories/:sid/view', requireUser, (req, res) => {
-    const story = storyForMember(Number(req.params.sid), req.user.id);
-    if (!story) return res.status(404).json({ error: 'ストーリーは期限切れです' });
-    db.prepare('INSERT OR IGNORE INTO story_views (story_id, user_id, viewed_at) VALUES (?, ?, ?)').run(
-      story.id,
-      req.user.id,
-      Date.now()
-    );
-    res.json({ ok: true });
-  });
-
-  app.post('/api/stories/:sid/react', requireUser, (req, res) => {
-    const emoji = String(req.body?.emoji || '');
-    if (!REACTIONS.includes(emoji)) return res.status(400).json({ error: 'invalid reaction' });
-    const story = storyForMember(Number(req.params.sid), req.user.id);
-    if (!story) return res.status(404).json({ error: 'ストーリーは期限切れです' });
-    const del = db
-      .prepare('DELETE FROM reactions WHERE story_id = ? AND user_id = ? AND emoji = ?')
-      .run(story.id, req.user.id, emoji);
-    if (!del.changes) {
-      db.prepare('INSERT INTO reactions (story_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)').run(
-        story.id,
-        req.user.id,
-        emoji,
-        Date.now()
-      );
-    }
-    res.json({ ok: true, active: !del.changes });
-  });
-
-  // ---------- 自動更新される Spotify プレイリスト ----------
-  // 有効な曲が変わるたびに (投稿・削除・曲の失効)、各メンバーの Spotify プレイリストの中身を置き換える
-  const syncing = new Set();
-
-  async function syncPlaylist(row) {
-    const key = `${row.group_id}:${row.user_id}`;
-    if (syncing.has(key)) return null;
-    syncing.add(key);
-    try {
-      const conn = await getConnection(row.user_id, 'spotify');
-      if (!conn) {
-        db.prepare('DELETE FROM playlist_syncs WHERE group_id = ? AND user_id = ?').run(row.group_id, row.user_id);
-        return null;
+    const posts = [];
+    for (const p of rows) {
+      const isMine = p.user_id === user.id;
+      if (!unlocked && !isMine) {
+        // 未投稿の人には中身を送らない
+        posts.push({ id: p.id, user_id: p.user_id, day: p.day, created_at: p.created_at, locked: true });
+        continue;
       }
-      const tracks = activeTracks(row.group_id);
-      const { uris, missing } = await providers.spotify.resolveUris(conn.access_token, tracks);
-      const serialized = JSON.stringify(uris);
-      if (serialized !== row.last_uris) {
-        try {
-          await providers.spotify.replaceItems(conn.access_token, row.playlist_id, uris);
-        } catch (e) {
-          // ユーザーが Spotify 側でプレイリストを削除した
-          if (e.status === 404) {
-            db.prepare('DELETE FROM playlist_syncs WHERE group_id = ? AND user_id = ?').run(row.group_id, row.user_id);
-            return null;
-          }
-          throw e;
-        }
-      }
-      db.prepare('UPDATE playlist_syncs SET last_uris = ?, synced_at = ? WHERE group_id = ? AND user_id = ?').run(
-        serialized,
-        Date.now(),
-        row.group_id,
-        row.user_id
+      const reactions = await all(
+        db,
+        'SELECT r.emoji, r.user_id, u.name FROM reactions r JOIN users u ON u.id = r.user_id WHERE r.post_id = ? ORDER BY r.created_at',
+        p.id
       );
-      return { added: uris.length, missing };
-    } finally {
-      syncing.delete(key);
+      posts.push({ ...postToJson(p), viewed: Boolean(p.viewed) || isMine, view_count: p.view_count, reactions });
     }
-  }
-
-  async function syncGroup(groupId) {
-    const rows = db.prepare('SELECT * FROM playlist_syncs WHERE group_id = ?').all(groupId);
-    for (const row of rows) await syncPlaylist(row).catch((e) => console.error('sync failed', e.message));
-  }
-
-  function syncGroupSoon(groupId) {
-    setImmediate(() => syncGroup(groupId).catch(() => {}));
-  }
-
-  async function syncAll() {
-    purgeExpired(db);
-    const rows = db.prepare('SELECT * FROM playlist_syncs').all();
-    for (const row of rows) await syncPlaylist(row).catch((e) => console.error('sync failed', e.message));
-  }
-
-  app.post('/api/groups/:id/spotify-sync', requireUser, requireMember, wrap(async (req, res) => {
-    const conn = await getConnection(req.user.id, 'spotify');
-    if (!conn) return res.status(400).json({ error: 'Spotify が未連携です' });
-    let row = db.prepare('SELECT * FROM playlist_syncs WHERE group_id = ? AND user_id = ?').get(req.groupId, req.user.id);
-    if (!row) {
-      const group = db.prepare('SELECT name FROM groups WHERE id = ?').get(req.groupId);
-      const pl = await providers.spotify.createEmptyPlaylist(conn.access_token, {
-        name: `${group.name} · 24h`,
-        description: 'グループのみんなが最近24時間に聴いた曲。再生から24時間で自動的に入れ替わります — Music Story',
-      });
-      db.prepare('INSERT INTO playlist_syncs (group_id, user_id, playlist_id, url) VALUES (?, ?, ?, ?)').run(
-        req.groupId,
-        req.user.id,
-        pl.id,
-        pl.url
-      );
-      row = db.prepare('SELECT * FROM playlist_syncs WHERE group_id = ? AND user_id = ?').get(req.groupId, req.user.id);
-    }
-    const result = (await syncPlaylist({ ...row, last_uris: null })) || { added: 0, missing: 0 };
-    res.json({ url: row.url, ...result });
-  }));
-
-  // 同期を止める (Spotify 上のプレイリストはそのまま残る)
-  app.delete('/api/groups/:id/spotify-sync', requireUser, requireMember, (req, res) => {
-    db.prepare('DELETE FROM playlist_syncs WHERE group_id = ? AND user_id = ?').run(req.groupId, req.user.id);
-    res.json({ ok: true });
+    return c.json({ group, me: user.id, today, unlocked, members, posts, reactions: REACTIONS });
   });
 
-  // Apple Music は API でプレイリストから曲を削除できないため、その時点の曲で1回だけ作成する
-  app.post('/api/groups/:id/export', requireUser, requireMember, wrap(async (req, res) => {
-    const conn = await getConnection(req.user.id, 'apple');
-    if (!conn) return res.status(400).json({ error: 'Apple Music が未連携です' });
-    const group = db.prepare('SELECT name FROM groups WHERE id = ?').get(req.groupId);
-    const tracks = activeTracks(req.groupId);
-    if (tracks.length === 0) return res.status(400).json({ error: '24時間以内のストーリーがありません' });
-    const date = new Date().toLocaleDateString('ja-JP', { timeZone: env.TZ || 'Asia/Tokyo' });
-    const result = await providers.apple.createPlaylist(conn.access_token, {
-      name: `${group.name} の24h (${date})`,
-      description: 'グループのみんなが最近聴いていた曲 — Music Story で作成',
-      tracks,
-      storefront: conn.storefront || 'jp',
-    });
-    res.json(result);
-  }));
-
-  app.use(express.static(path.join(__dirname, '..', 'public')));
-
-  // エラーハンドラー
-  app.use((err, _req, res, _next) => {
-    // 自前のエラー (expose) と express のパースエラーのみメッセージを返す
-    const status = err.expose && err.status ? err.status : 500;
-    if (status >= 500) console.error(err);
-    res.status(status).json({ error: status >= 500 ? 'サーバーエラーが発生しました' : err.message });
+  // メンバーを外す (作成者は誰でも、それ以外は自分だけ = 退出)
+  app.delete('/api/groups/:id/members/:uid', async (c) => {
+    const { user, gid } = await requireMember(c);
+    const target = Number(c.req.param('uid'));
+    const group = await one(c.env.DB, 'SELECT created_by FROM groups WHERE id = ?', gid);
+    if (target !== user.id && group.created_by !== user.id) throw new HttpError(403, '作成者だけがメンバーを外せます');
+    await run(c.env.DB, 'DELETE FROM group_members WHERE group_id = ? AND user_id = ?', gid, target);
+    const left = await one(c.env.DB, 'SELECT COUNT(*) AS n FROM group_members WHERE group_id = ?', gid);
+    if (!left.n) await run(c.env.DB, 'DELETE FROM groups WHERE id = ?', gid);
+    return c.json({ ok: true });
   });
 
-  // 失効した曲の削除と Spotify プレイリストの入れ替えを定期実行 (既定: 5分ごと)
-  purgeExpired(db);
-  const intervalMs = Number(env.SYNC_INTERVAL_MS) || 5 * 60 * 1000;
-  const timer = setInterval(() => syncAll().catch((e) => console.error(e)), intervalMs);
-  timer.unref();
-
-  return { app, db, providers, syncAll };
+  return app;
 }
-
-module.exports = { createApp };

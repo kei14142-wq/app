@@ -1,21 +1,25 @@
 {
   "name": "music-story",
   "version": "0.1.0",
-  "description": "最近聴いた曲をグループで24時間限定のストーリーとしてシェアするアプリ",
-  "main": "server.js",
-  "directories": {
-    "test": "test"
-  },
+  "description": "毎日「今日いちばん良かった曲」を1曲だけ友達とシェアする、音楽版BeReal的アプリ (Cloudflare 無料プランで動作)",
   "scripts": {
-    "start": "node --disable-warning=ExperimentalWarning server.js",
-    "dev": "node --watch --disable-warning=ExperimentalWarning server.js",
-    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
-  },
-  "dependencies": {
-    "express": "^4.22.3"
+    "dev": "wrangler dev",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
+    "deploy": "wrangler deploy",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js",
+    "dev:node": "node --disable-warning=ExperimentalWarning scripts/dev-node.js"
   },
   "private": true,
   "engines": {
     "node": ">=22.13"
-  }
+  },
+  "dependencies": {
+    "hono": "^4.13.23"
+  },
+  "devDependencies": {
+    "@hono/node-server": "^1.19.19",
+    "wrangler": "^4.169.1"
+  },
+  "type": "module"
 }
